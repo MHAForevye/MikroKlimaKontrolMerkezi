@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createHmac } from 'node:crypto';
+import { createHmac, createHash, randomBytes } from 'node:crypto';
 
 let DatabaseSync = null;
 try { ({ DatabaseSync } = await import('node:sqlite')); } catch (e) {}
@@ -153,4 +153,145 @@ test('id: CORS yalnızca ID_ORIGIN/MARKET_ORIGIN adreslerine; e-posta servisi yo
   assert.equal((await raw('OPTIONS', '/identity/login', undefined, { Origin: 'https://kotu.example' })).status, 403);
   delete env.__mail;
   const r = await raw('POST', '/identity/register', { email: 'z@z.co', password: 'Parola12345' }); assert.equal(r.status, 503); assert.equal((await r.json()).code, 'MAIL_UNAVAILABLE');
+});
+
+
+/* ===== FOREVYE ID -> Nexus Pass otomatik üyelik ve isteğe bağlı paylaşım ===== */
+async function passAppSession(env, call, email = 'pass-id@example.com') {
+  await call('/identity/register', { email, password: 'PassIdParola123' });
+  await call('/identity/email/verify', { email, code: lastCode(env) });
+  const login = await call('/identity/login', { email, password: 'PassIdParola123' });
+  assert.ok(login.j.accessToken, 'FOREVYE ID oturumu açıldı');
+  const H = { Authorization: 'Bearer ' + login.j.accessToken };
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const redirect = 'https://mhaforevye.github.io/nexus-pass/';
+  const auth = await call('/identity/authorize', {
+    app: 'nexus-pass', redirect, state: 'pass-state-123456', challenge
+  }, H);
+  assert.equal(auth.s, 200, JSON.stringify(auth.j));
+  const code = new URL(auth.j.redirect).searchParams.get('code');
+  const exchange = await call('/identity/token/exchange', {
+    code, verifier, app: 'nexus-pass', redirect, tokens: true
+  });
+  assert.equal(exchange.s, 200, JSON.stringify(exchange.j));
+  return { uid: login.j.user?.userId || (await call('/identity/profile', {}, H, 'GET')).j.userId,
+    H: { Authorization: 'Bearer ' + exchange.j.accessToken }, email };
+}
+
+test('Nexus Pass ID: satın alma üyeliği doğrudan ID hesabına tanımlar; paylaşım kodu yalnızca istenince üretilir', { skip }, async () => {
+  const { env, call } = await setup();
+  const id = await passAppSession(env, call);
+  const sync = await call('/api/npass/id/sync', {}, id.H);
+  assert.equal(sync.s, 200, JSON.stringify(sync.j));
+  const link = env.db.prepare('SELECT site_id FROM np_links WHERE uid=?').get(id.uid);
+  assert.ok(link?.site_id, 'ID kullanıcısı için sunucu tarafında kristal cüzdanı açıldı');
+  env.db.prepare('UPDATE users SET bal=1000 WHERE id=?').run(link.site_id);
+
+  const catalog = await call('/api/npass/id/subscriptions/catalog', {}, id.H);
+  const product = catalog.j.products.find(x => x.id === 'mantar-pro');
+  assert.ok(product);
+  const buy = await call('/api/npass/id/subscriptions/purchase', {
+    product_id: product.id, periods: 1, idem: 'id-pass-buy-123456789'
+  }, id.H);
+  assert.equal(buy.s, 201, JSON.stringify(buy.j));
+  const owned = await call('/api/npass/id/subscriptions/state', {}, id.H);
+  const sub = owned.j.subscriptions.find(x => x.product_id === product.id && x.active);
+  assert.ok(sub, 'üyelik ID hesabında aktif');
+  assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM passes WHERE uid=?').get(link.site_id).n, 0,
+    'satın alma anında paylaşım kodu zorunlu üretilmedi');
+
+  const share = await call('/api/npass/id/subscriptions/share-code', { product_id: product.id }, id.H);
+  assert.equal(share.s, 200, JSON.stringify(share.j));
+  assert.match(share.j.code, /^[A-Z2-9]{13}$/);
+  assert.equal(share.j.maxDevices, 2);
+  const same = await call('/api/npass/id/subscriptions/share-code', { product_id: product.id }, id.H);
+  assert.equal(same.j.code, share.j.code, 'aynı üyelik için kod tekrar üretmek yerine aynı kodu verir');
+
+  const redeem = async (device) => call('/api/mantarpano/redeem', {
+    code: share.j.code, app: 'mantarpano', device, v: 1
+  });
+  const first = await redeem('id-device-0001');
+  assert.equal(first.s, 200);
+  const second = await redeem('id-device-0002');
+  assert.equal(second.s, 200);
+  const third = await redeem('id-device-0003');
+  assert.equal(third.s, 409, 'üçüncü cihaz mevcut 2 cihaz sınırını aşamaz');
+});
+
+test('Nexus Pass ID: eski satın alınmış Mantar kodu ID üyeliğine taşınır ve aynı kod paylaşılabilir kalır', { skip }, async () => {
+  const { env, call } = await setup();
+  const old = await call('/api/init');
+  await call('/api/admin/add', { to: old.j.id, n: 1000 }, { 'X-MK-Admin': 'x'.repeat(24) });
+  const bought = await call('/api/pass/buy', { tier: 'pro' }, { Authorization: 'Bearer ' + old.j.id + '.' + old.j.token });
+  assert.equal(bought.s, 200);
+  const oldCode = bought.j.pass.c;
+
+  const id = await passAppSession(env, call, 'legacy-pass-id@example.com');
+  const sync = await call('/api/npass/id/sync', { hesap: old.j.id + '.' + old.j.token }, id.H);
+  assert.equal(sync.s, 200, JSON.stringify(sync.j));
+  const subs = await call('/api/npass/id/subscriptions/state', {}, id.H);
+  const sub = subs.j.subscriptions.find(x => x.product_id === 'mantar-pro' && x.active);
+  assert.ok(sub, 'eski kod satın alımı yeni üyelik kaydına taşındı');
+  const share = await call('/api/npass/id/subscriptions/share-code', { product_id: 'mantar-pro' }, id.H);
+  assert.equal(share.s, 200);
+  assert.equal(share.j.code, oldCode, 'eski satın alım kodu korunur, yenisi gereksiz üretilmez');
+});
+
+
+test('Nexus Pass kristal aktarımı: banka yanıtı kaybolursa aynı referansla yeniden dener, iki tarafta çift bakiye oluşturmaz', { skip }, async () => {
+  const { env, call } = await setup();
+  const id = await passAppSession(env, call, 'crystal-transfer-id@example.com');
+  const sync = await call('/api/npass/id/sync', {}, id.H);
+  assert.equal(sync.s, 200);
+  const link = env.db.prepare('SELECT site_id FROM np_links WHERE uid=?').get(id.uid);
+  env.db.prepare('UPDATE users SET bal=500 WHERE id=?').run(link.site_id);
+  env.NEXUS_BANK_API_URL = 'https://bank.test';
+  env.NEXUS_SECRET = 'shared-mikro-bank-secret-for-test';
+
+  const nativeFetch = globalThis.fetch;
+  const deposits = new Map();
+  let depositCalls = 0, loseFirstResponse = true;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = String(input);
+    const raw = String(init.body || '{}');
+    const ts = init.headers['x-nx-timestamp'];
+    const sig = init.headers['x-nx-signature'];
+    assert.equal(sig, createHmac('sha256', env.NEXUS_SECRET).update(ts + '.' + raw).digest('hex'), 'bankaya giden istek HMAC ile imzalı');
+    const body = JSON.parse(raw);
+    if (url.endsWith('/api/ext/crystal/deposit')) {
+      depositCalls++;
+      if (!deposits.has(body.ref)) deposits.set(body.ref, body.qty);
+      if (loseFirstResponse) { loseFirstResponse = false; throw new Error('simulated response timeout after bank commit'); }
+      const qty = [...deposits.values()].reduce((a, b) => a + b, 0);
+      return new Response(JSON.stringify({ ok: true, credited: false, replayed: true, balanceQty: qty, crystals: qty / 10000 }), { status: 200 });
+    }
+    if (url.endsWith('/api/ext/crystal/account')) {
+      const qty = [...deposits.values()].reduce((a, b) => a + b, 0);
+      return new Response(JSON.stringify({ ok: true, linked: true, qty, crystals: qty / 10000 }), { status: 200 });
+    }
+    throw new Error('unexpected bank URL ' + url);
+  };
+  try {
+    const idem = 'transfer-retry-123456789';
+    const first = await call('/api/npass/id/crystal/transfer', { crystals: 12, idem }, id.H);
+    assert.equal(first.s, 503);
+    assert.equal(first.j.pending, true, JSON.stringify(first.j));
+    assert.equal(deposits.size, 1);
+    assert.equal([...deposits.values()][0], 120000);
+
+    const retry = await call('/api/npass/id/crystal/transfer', { crystals: 12, idem }, id.H);
+    assert.equal(retry.s, 200, JSON.stringify(retry.j));
+    assert.equal(retry.j.transferred, 12);
+    assert.equal(retry.j.bank.crystals, 12);
+    assert.equal(depositCalls, 2, 'ikinci istek aynı referansı bankaya yeniden gönderdi');
+    assert.equal(deposits.size, 1, 'banka tarafında bir adet yatırma kaydı kaldı');
+    assert.equal(env.db.prepare('SELECT bal FROM users WHERE id=?').get(link.site_id).bal, 488,
+      'Mikro-Klima cüzdanından yalnızca bir kez düşüldü');
+
+    const finalRetry = await call('/api/npass/id/crystal/transfer', { crystals: 12, idem }, id.H);
+    assert.equal(finalRetry.s, 200);
+    assert.equal(finalRetry.j.repeated, true);
+    assert.equal(depositCalls, 2, 'tamamlanmış transfer artık yeniden yatırılmaz');
+  } finally { globalThis.fetch = nativeFetch; }
 });

@@ -823,7 +823,7 @@ async function route(req, env) {
 }
 
 /* ===== Modüller (Nexus Pass, Nexus hediye kartı, FOREVYE ID) ===== */
-const CTX = { today, appAuth: (...a) => IDENT.appAuth(...a), json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, cardOk, ensureCards };
+const CTX = { today, appAuth: (...a) => IDENT.appAuth(...a), json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, cardOk, ensureCards, state, claimDaily, subscriptionApi };
 const NEX = makeNexus(CTX), IDENT = makeIdentity(CTX), TIMER_REWARDS = makeTimerRewards(CTX);
 /* FOREVYE ID'ye erişebilen adresler: koda gömülü iki GitHub hesabı (worker/origins.js, HER ZAMAN) + ID_ORIGIN/MARKET_ORIGIN/ZP_ORIGIN (virgülle, ek adresler).
    Panel değişkenleri boş/yanlış olsa bile FOREVYE ID çalışır. Çerez yok, kimlik Authorization başlığında. */

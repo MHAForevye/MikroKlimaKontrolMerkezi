@@ -17,9 +17,272 @@ export const NP = {
 const prod = id => NP.products.find(p => p.id === String(id)) || null;
 
 export function makeNexus(c) {
-  const { json, fail, sha256hex, rndStr, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp } = c;
+  const { json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, state, claimDaily, subscriptionApi } = c;
   const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
   const nowMs = () => Date.now();
+  const idSchemaReady = new WeakSet();
+  async function ensureIdWalletSchema(env) {
+    if (idSchemaReady.has(env.DB)) return;
+    await env.DB.batch([
+      env.DB.prepare('CREATE TABLE IF NOT EXISTS np_links (uid TEXT PRIMARY KEY, site_id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL)'),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS crystal_bank_transfers (
+        ref TEXT PRIMARY KEY, uid TEXT NOT NULL, id_user_id TEXT NOT NULL, site_id TEXT NOT NULL,
+        idem TEXT NOT NULL, crystals INTEGER NOT NULL CHECK(crystals > 0), qty INTEGER NOT NULL CHECK(qty > 0),
+        status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        UNIQUE(uid, idem)
+      )`),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_crystal_bank_transfers_uid ON crystal_bank_transfers(uid, created_at DESC)'),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS npass_share_codes (
+        uid TEXT NOT NULL, product_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
+        expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(uid, product_id)
+      )`)
+    ]);
+    idSchemaReady.add(env.DB);
+  }
+
+  async function idIdentity(env, uid, requireVerified = false) {
+    const row = await env.DB.prepare('SELECT id,email,verified FROM id_users WHERE id=?').bind(uid).first();
+    if (!row || !row.email || (requireVerified && !row.verified)) return null;
+    return { id: row.id, email: String(row.email).trim().toLowerCase(), emailVerified: !!row.verified };
+  }
+
+  async function walletForId(env, a, b = {}) {
+    await ensureIdWalletSchema(env);
+    let link = await env.DB.prepare('SELECT site_id FROM np_links WHERE uid=?').bind(a.uid).first();
+    // İlk cihazdaki eski Site ID + anahtar, FOREVYE ID hesabına bir defa bağlanır.
+    // Sonraki cihazlarda istemcinin eski anahtara ihtiyacı kalmaz.
+    if (!link && b.hesap) {
+      const m = /^(\d{8})\.([A-Za-z0-9_-]{20,64})$/.exec(String(b.hesap).trim());
+      const legacy = m && await auth(new Request('https://x/', { headers: { Authorization: 'Bearer ' + m[1] + '.' + m[2] } }), env);
+      if (!legacy) return fail('Mevcut kristal hesabı doğrulanamadı; bakiye güvenliği için yeni hesap açılmadı.', 401);
+      try {
+        await env.DB.prepare('INSERT INTO np_links(uid,site_id,at) VALUES(?,?,?)').bind(a.uid, legacy.id, nowMs()).run();
+      } catch (_) {
+        return fail('Bu kristal hesabı başka bir FOREVYE ID hesabına bağlı.', 409);
+      }
+      link = { site_id: legacy.id };
+    }
+    if (!link) {
+      // İlk kez FOREVYE ID ile giren kullanıcıya sunucuda cüzdan açılır; gizli anahtar tarayıcıya verilmez.
+      for (let i = 0; i < 8 && !link; i++) {
+        const id = String(10000000 + rndInt(90000000));
+        const secret = rndStr(40, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-');
+        try {
+          await env.DB.batch([
+            env.DB.prepare('INSERT INTO users(id,token_hash,created) VALUES(?,?,?)').bind(id, await sha256hex(secret), nowSec()),
+            env.DB.prepare('INSERT INTO np_links(uid,site_id,at) VALUES(?,?,?)').bind(a.uid, id, nowMs())
+          ]);
+          link = { site_id: id };
+        } catch (_) { /* eşzamanlı ilk giriş veya ID çakışması: bağlantıyı tekrar oku */
+          link = await env.DB.prepare('SELECT site_id FROM np_links WHERE uid=?').bind(a.uid).first();
+        }
+      }
+    }
+    if (!link) return fail('FOREVYE ID kristal hesabı oluşturulamadı. Tekrar dene.', 500);
+    const u = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(link.site_id).first();
+    return u || fail('FOREVYE ID hesabına bağlı kristal cüzdanı bulunamadı.', 409);
+  }
+
+  async function serviceHmac(secret, message) {
+    const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    return hex(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message)));
+  }
+  async function bankService(env, identity, path, extra = {}) {
+    if (!identity || !identity.emailVerified) return { ok: false, status: 403, error: 'FOREVYE ID e-posta doğrulaması gerekli.' };
+    if (!env.NEXUS_SECRET || env.NEXUS_SECRET.length < 16) return { ok: false, status: 503, error: 'Banka bağlantı anahtarı sunucuda ayarlı değil.' };
+    const base = String(env.NEXUS_BANK_API_URL || '').replace(/\/+$/, '');
+    if (!/^https:\/\//i.test(base)) return { ok: false, status: 503, error: 'Banka API adresi geçersiz.' };
+    const raw = JSON.stringify({ id_user_id: identity.id, email: identity.email, email_verified: true, ...extra });
+    const ts = String(Date.now());
+    const signature = await serviceHmac(env.NEXUS_SECRET, ts + '.' + raw);
+    let response;
+    try {
+      response = await fetch(base + path, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-nx-timestamp': ts, 'x-nx-signature': signature },
+        body: raw, cache: 'no-store', signal: AbortSignal.timeout(10000)
+      });
+    } catch (_) { return { ok: false, status: 503, error: 'Banka bağlantısına ulaşılamadı. Aktarım beklemede; aynı işlemi tekrar deneyebilirsin.', network: true }; }
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.ok !== true) {
+      const e = data.error || {};
+      return { ok: false, status: response.status, error: e.message || e.code || 'Banka işlemi tamamlanamadı.', code: e.code || '' };
+    }
+    return { ok: true, data };
+  }
+
+  async function idSync(env, a, b) {
+    const u = await walletForId(env, a, b);
+    if (u instanceof Response) return u;
+    const extra = await claimDaily(env, u.id, b && b.hint);
+    return json(Object.assign(await state(env, u.id, extra), { identity: { userId: a.uid, linked: true } }));
+  }
+
+  async function idCrystalState(env, a, b) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('Banka kristalleri için FOREVYE ID e-posta doğrulaması gerekli.', 403, { code: 'id_email_unverified' });
+    const result = await bankService(env, identity, '/api/ext/crystal/account');
+    if (!result.ok) return fail(result.error, result.status, { code: result.code || 'bank_unavailable' });
+    return json({ ok: true, bank: { linked: true, qty: Number(result.data.qty || 0), crystals: Number(result.data.crystals || 0) } });
+  }
+
+  async function idCrystalTransfer(env, a, b) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('Banka aktarımı için FOREVYE ID e-posta doğrulaması gerekli.', 403, { code: 'id_email_unverified' });
+    const u = await walletForId(env, a, b);
+    if (u instanceof Response) return u;
+    await ensureIdWalletSchema(env);
+    const crystalsRaw = String(b.crystals == null ? '' : b.crystals).trim();
+    if (!/^\d{1,7}$/.test(crystalsRaw)) return fail('Aktarılacak miktar tam sayı kristal olmalı.');
+    const crystals = Number(crystalsRaw);
+    if (!Number.isSafeInteger(crystals) || crystals < 1 || crystals > 1000000) return fail('Tek seferde 1–1.000.000 kristal aktarılabilir.');
+    const idem = String(b.idem || '');
+    if (!/^[A-Za-z0-9_-]{12,80}$/.test(idem)) return fail('İşlem anahtarı geçersiz.');
+    const qty = crystals * 10000;
+    const ref = 'mkx_' + a.uid.slice(4) + '_' + idem;
+    let transfer = await env.DB.prepare('SELECT * FROM crystal_bank_transfers WHERE uid=? AND idem=?').bind(a.uid, idem).first();
+    if (transfer && (transfer.crystals !== crystals || transfer.qty !== qty || transfer.id_user_id !== a.uid)) {
+      return fail('Bu işlem anahtarı farklı tutarla kullanılmış.', 409);
+    }
+    if (!transfer) {
+      const t = nowSec();
+      await env.DB.batch([
+        env.DB.prepare('UPDATE users SET bal=bal-?,spent=spent+? WHERE id=? AND bal>=?').bind(crystals, crystals, u.id, crystals),
+        env.DB.prepare(`INSERT INTO crystal_bank_transfers(ref,uid,id_user_id,site_id,idem,crystals,qty,status,created_at,updated_at)
+          SELECT ?,?,?,?,?,?,?,'pending',?,? WHERE changes()=1`)
+          .bind(ref, a.uid, a.uid, u.id, idem, crystals, qty, t, t),
+        env.DB.prepare(`INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'bank_transfer', ?, ?, ?
+          WHERE EXISTS(SELECT 1 FROM crystal_bank_transfers WHERE ref=?)`)
+          .bind(u.id, -crystals, ref, stamp(), ref)
+      ]);
+      transfer = await env.DB.prepare('SELECT * FROM crystal_bank_transfers WHERE uid=? AND idem=?').bind(a.uid, idem).first();
+      if (!transfer) return fail('Kristal bakiyesi yetersiz.', 400, await state(env, u.id));
+    }
+    if (transfer.status === 'completed') {
+      const bank = await bankService(env, identity, '/api/ext/crystal/account');
+      const fresh = await state(env, u.id);
+      return json({ ok: true, repeated: true, transferred: crystals, s: fresh.s, bank: bank.ok ? { crystals: bank.data.crystals, qty: bank.data.qty } : null, reference: ref });
+    }
+    if (transfer.status === 'refunded') return fail('Bu aktarım reddedildi ve kristallerin cüzdanına iade edildi. Yeni işlem başlatabilirsin.', 409);
+
+    const result = await bankService(env, identity, '/api/ext/crystal/deposit', { source: 'mikroklima_wallet', ref: transfer.ref, qty: transfer.qty });
+    if (!result.ok) {
+      if (result.status >= 400 && result.status < 500 && result.status !== 408 && result.status !== 429) {
+        const t = nowSec();
+        await env.DB.batch([
+          env.DB.prepare("UPDATE crystal_bank_transfers SET status='refunded',updated_at=? WHERE ref=? AND status='pending'").bind(t, transfer.ref),
+          env.DB.prepare('UPDATE users SET bal=bal+?,spent=MAX(0,spent-?) WHERE id=? AND changes()=1').bind(crystals, crystals, u.id),
+          env.DB.prepare("INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'bank_transfer_refund', ?, ?, ? WHERE changes()=1").bind(u.id, crystals, transfer.ref, stamp())
+        ]);
+        return fail('Banka aktarımı kabul etmedi: ' + result.error + ' Kristaller cüzdanına iade edildi.', result.status, { code: result.code || 'bank_rejected' });
+      }
+      await env.DB.prepare('UPDATE crystal_bank_transfers SET updated_at=? WHERE ref=? AND status=\'pending\'').bind(nowSec(), transfer.ref).run();
+      return fail(result.error + ' Aktarım beklemede; aynı miktarla tekrar deneyebilirsin.', 503, { code: 'transfer_pending', pending: true, reference: ref, crystals });
+    }
+    await env.DB.prepare("UPDATE crystal_bank_transfers SET status='completed',updated_at=? WHERE ref=? AND status='pending'").bind(nowSec(), transfer.ref).run();
+    const fresh = await state(env, u.id);
+    return json({ ok: true, repeated: false, transferred: crystals, s: fresh.s,
+      bank: { crystals: Number(result.data.crystals || 0), qty: Number(result.data.balanceQty || 0) }, reference: ref });
+  }
+
+  async function migrateLegacyPasses(env, u) {
+    // Eski Site ID tabanlı satın alımlar kaybolmasın: mevcut kodlar aynı aboneliğin
+    // paylaşılabilir kodu olarak korunur; bekleyen (henüz kullanılmamış) satın alımın
+    // süresi ID hesabına ilk geçişte başlatılır.
+    const now = nowSec();
+    const kinds = [
+      { table: 'passes', kind: 'mantar', app: 'mantarpano', product: r => 'mantar-' + r.tier, tier: r => r.tier },
+      { table: 'zpasses', kind: 'zaman', app: 'zamanlayici', product: r => 'timer-' + r.tier + '-' + r.days, tier: r => r.tier }
+    ];
+    for (const spec of kinds) {
+      const rows = (await env.DB.prepare(`SELECT code,tier,days,cost,created,used_at,exp FROM ${spec.table} WHERE uid=? ORDER BY created ASC`).bind(u.id).all()).results || [];
+      for (const row of rows) {
+        const productId = spec.product(row), idem = 'legacy_' + spec.kind + '_' + row.code;
+        const prior = await env.DB.prepare('SELECT id FROM subscription_orders WHERE uid=? AND idem=?').bind(u.id, idem).first();
+        if (prior) continue;
+        const days = Number(row.days);
+        if (!Number.isInteger(days) || days < 1 || days > 3650) continue;
+        const existing = await env.DB.prepare('SELECT expires_at FROM subscriptions WHERE uid=? AND product_id=?').bind(u.id, productId).first();
+        let startsAt = Number(row.used_at || 0), expiresAt = Number(row.exp || 0);
+        if (!startsAt) {
+          startsAt = Math.max(now, Number(existing && existing.expires_at || 0));
+          expiresAt = startsAt + days * 86400;
+          await env.DB.prepare(`UPDATE ${spec.table} SET used_at=?,exp=? WHERE code=? AND uid=? AND used_at IS NULL`)
+            .bind(startsAt, expiresAt, row.code, u.id).run();
+        }
+        if (!expiresAt) continue;
+        if (expiresAt <= now && (!existing || Number(existing.expires_at) <= now)) continue;
+        const purchaseId = 'LEG_' + spec.kind + '_' + row.code;
+        const t = Number(row.created || now);
+        await env.DB.batch([
+          env.DB.prepare(`INSERT OR IGNORE INTO subscription_orders(id,uid,product_id,periods,cost,idem,created_at) VALUES(?,?,?,1,?,?,?)`)
+            .bind(purchaseId, u.id, productId, Math.max(0, Number(row.cost || 0)), idem, t),
+          env.DB.prepare(`INSERT INTO subscriptions(id,uid,product_id,app,tier,name,unit_cost,duration_sec,starts_at,expires_at,auto_renew,status,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)
+            ON CONFLICT(uid,product_id) DO UPDATE SET
+              starts_at=MIN(subscriptions.starts_at,excluded.starts_at),
+              expires_at=MAX(subscriptions.expires_at,excluded.expires_at),
+              status=CASE WHEN MAX(subscriptions.expires_at,excluded.expires_at)>? THEN 'active' ELSE 'expired' END,
+              updated_at=excluded.updated_at`)
+            .bind(purchaseId, u.id, productId, spec.app, spec.tier(row), spec.kind === 'mantar' ? 'Mantar Pano ' + row.tier : 'Zamanlayıcı ' + row.tier + ' · ' + days + ' gün',
+              Math.max(0, Number(row.cost || 0)), days * 86400, startsAt, expiresAt, expiresAt > now ? 'active' : 'expired', now, now),
+          env.DB.prepare(`INSERT OR IGNORE INTO npass_share_codes(uid,product_id,kind,code,expires_at,created_at)
+            SELECT ?,?,?,?,?,? WHERE ?>? AND EXISTS(SELECT 1 FROM subscriptions WHERE uid=? AND product_id=? AND status='active' AND expires_at>?)`)
+            .bind(u.id, productId, spec.kind, row.code, expiresAt, t, expiresAt, now, u.id, productId, now)
+        ]);
+      }
+    }
+  }
+
+  async function idSubscriptionApi(req, env, a, b, path) {
+    const u = await walletForId(env, a, b);
+    if (u instanceof Response) return u;
+    // Bu ilk çağrı tablo şemasını hazırlar; sonra eski satın alımları ID üyeliğine taşır.
+    const prepared = await subscriptionApi(req, env, u, '/api/subscriptions/state', {});
+    if (!prepared.ok) return prepared;
+    await ensureIdWalletSchema(env);
+    await migrateLegacyPasses(env, u);
+    return path === '/api/subscriptions/state' ? subscriptionApi(req, env, u, path, b) : subscriptionApi(req, env, u, path, b);
+  }
+
+  async function idShareCode(env, req, a, b) {
+    const u = await walletForId(env, a, b);
+    if (u instanceof Response) return u;
+    const productId = String(b.product_id || '');
+    const prepared = await idSubscriptionApi(req, env, a, b, '/api/subscriptions/state');
+    if (prepared.status >= 400) return prepared;
+    const sub = await env.DB.prepare(`SELECT * FROM subscriptions
+      WHERE uid=? AND product_id=? AND status='active' AND expires_at>?`)
+      .bind(u.id, productId, nowSec()).first();
+    if (!sub) return fail('Bu ürüne ait aktif aboneliğin bulunamadı.', 404);
+    const kind = sub.app === 'mantarpano' ? 'mantar' : sub.app === 'zamanlayici' ? 'zaman' : '';
+    if (!kind) return fail('Bu uygulama için paylaşım kodu henüz desteklenmiyor.', 400);
+    await ensureIdWalletSchema(env);
+    let saved = await env.DB.prepare('SELECT code FROM npass_share_codes WHERE uid=? AND product_id=?').bind(u.id, productId).first();
+    let code = saved && saved.code;
+    const exp = Number(sub.expires_at), days = Math.max(1, Math.ceil((exp - nowSec()) / 86400)), t = nowSec();
+    const table = kind === 'mantar' ? 'passes' : 'zpasses';
+    if (!code) {
+      for (let i = 0; i < 5 && !code; i++) {
+        const candidate = rndStr(13, AB);
+        try {
+          await env.DB.batch([
+            env.DB.prepare(`INSERT INTO ${table}(code,uid,tier,days,cost,t,created,used_at,exp,devs) VALUES(?,?,?,?,0,?,?,?,?, '')`)
+              .bind(candidate, u.id, sub.tier, days, stamp(), t, t, exp),
+            env.DB.prepare('INSERT INTO npass_share_codes(uid,product_id,kind,code,expires_at,created_at) VALUES(?,?,?,?,?,?)')
+              .bind(u.id, productId, kind, candidate, exp, t)
+          ]);
+          code = candidate;
+        } catch (_) {
+          saved = await env.DB.prepare('SELECT code FROM npass_share_codes WHERE uid=? AND product_id=?').bind(u.id, productId).first();
+          if (saved) code = saved.code;
+        }
+      }
+      if (!code) return fail('Paylaşım kodu üretilemedi. Tekrar dene.', 500);
+    }
+    await env.DB.prepare(`UPDATE ${table} SET days=?,exp=?,used_at=COALESCE(used_at,?) WHERE code=? AND uid=?`).bind(days, exp, t, code, u.id).run();
+    await env.DB.prepare('UPDATE npass_share_codes SET expires_at=? WHERE uid=? AND product_id=?').bind(exp, u.id, productId).run();
+    return json({ ok: true, app: sub.app, name: sub.name, code, expiresAt: exp, maxDevices: kind === 'mantar' ? CFG.mantar.maxDevices : CFG.zaman.maxDevices });
+  }
 
   const entOut = (e, p, snap) => ({ id: e.id, pid: e.pid, status: e.expires <= nowMs() ? 'expired' : 'active', starts: e.starts, expires: e.expires, purchaseId: e.purchase_id, product: p || null, snap: snap || null });
   const purOut = r => ({ id: r.id, pid: r.pid, app: r.app, name: r.name, price: r.price, dur: r.dur, status: r.status, at: r.at, ledger: r.ledger || undefined });
@@ -96,6 +359,19 @@ export function makeNexus(c) {
   async function handle(path, req, env, b) {
     if (path === '/api/npass/products') return products();
     if (path === '/api/npass/product') return product(b);
+    if (path.startsWith('/api/npass/id/')) {
+      const a = await c.appAuth(env, req, 'nexus-pass');
+      if (!a) return fail('FOREVYE ID oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });
+      if (path === '/api/npass/id/sync') return idSync(env, a, b);
+      if (path === '/api/npass/id/crystal/state') return idCrystalState(env, a, b);
+      if (path === '/api/npass/id/crystal/transfer') return idCrystalTransfer(env, a, b);
+      if (path === '/api/npass/id/subscriptions/catalog') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/catalog');
+      if (path === '/api/npass/id/subscriptions/state') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/state');
+      if (path === '/api/npass/id/subscriptions/purchase') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/purchase');
+      if (path === '/api/npass/id/subscriptions/auto-renew') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/auto-renew');
+      if (path === '/api/npass/id/subscriptions/share-code') return idShareCode(env, req, a, b);
+      return fail('Bulunamadı.', 404);
+    }
     let u = null;
     if (PAIR.test(req.headers.get('Authorization') || '')) u = await auth(req, env);
     else {

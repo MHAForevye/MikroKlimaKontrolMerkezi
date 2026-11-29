@@ -153,3 +153,15 @@ CREATE INDEX IF NOT EXISTS id_app_sessions_uid ON id_app_sessions(uid);
 CREATE INDEX IF NOT EXISTS id_app_sessions_a ON id_app_sessions(a_hash);
 CREATE INDEX IF NOT EXISTS id_app_sessions_r ON id_app_sessions(r_hash);
 CREATE TABLE IF NOT EXISTS np_links (uid TEXT PRIMARY KEY, site_id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL);
+
+-- FOREVYE ID ile bağlanan Nexus Pass cüzdanı: banka aktarımı ve isteğe bağlı abonelik paylaşım kodları.
+CREATE TABLE IF NOT EXISTS crystal_bank_transfers (
+  ref TEXT PRIMARY KEY, uid TEXT NOT NULL, id_user_id TEXT NOT NULL, site_id TEXT NOT NULL,
+  idem TEXT NOT NULL, crystals INTEGER NOT NULL CHECK(crystals > 0), qty INTEGER NOT NULL CHECK(qty > 0),
+  status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(uid, idem)
+);
+CREATE INDEX IF NOT EXISTS idx_crystal_bank_transfers_uid ON crystal_bank_transfers(uid, created_at DESC);
+CREATE TABLE IF NOT EXISTS npass_share_codes (
+  uid TEXT NOT NULL, product_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(uid, product_id)
+);
