@@ -364,9 +364,11 @@
     <h3 class="studio-sec">Hesabım</h3>
     <div class="card studio-card">
       <div class="k-stat">
-        <div><div class="param-label">Kristal bakiyen</div><div class="k-big"><span id="kBal">0</span><img class="crystal-mark-img k-gem-img" src="assets/crystal.svg" alt=""></div></div>
-        <div style="text-align:right"><div class="param-label">Site ID'n</div><div class="k-big k-id" id="kId">--------</div><button type="button" id="kCopyId" class="k-mini">Kopyala</button></div>
+        <div><div class="param-label">Kristal bakiyen · Nexus Bank</div><div class="k-big"><span id="kBal">—</span><img class="crystal-mark-img k-gem-img" src="assets/crystal.svg" alt="CRS"></div></div>
+        <div style="text-align:right"><div class="param-label">Klima Site ID'n</div><div class="k-big k-id" id="kId">--------</div><button type="button" id="kCopyId" class="k-mini">Kopyala</button></div>
       </div>
+      <div class="src-stats" id="kBankStatus" role="status" aria-live="polite">FOREVYE ID hesabındaki Nexus Bank ortak CRS bakiyesi yükleniyor…</div>
+      <div class="pref-btns"><button type="button" id="kBankLogin" class="setting-btn" hidden>FOREVYE ID ile giriş yap</button></div>
       <div class="src-stats" id="kToday"></div>
       <div class="stack" style="margin-top:10px" id="kOldWrap" hidden><button type="button" id="kRestoreOld" class="setting-btn">Önceki hesabımı geri yükle</button><small class="src-stats" style="margin:6px 0 0">Sunucu eski hesabını bulamadığı için yeni hesap açıldı. Eski hesabın bu cihazda duruyor; geri yüklersen bakiyen geri gelir.</small></div>
       <div class="pref-row" style="margin-top:10px"><label for="kCode">Hediye kodu<small>arkadaşından geldiyse</small></label>
@@ -420,7 +422,7 @@
     </div>
 
     <p class="studio-foot">Paketi aldığında mail taslağı açılır. Kod, doğrulamadan sonra mail ile gönderilir.</p>
-    <p class="studio-foot" style="opacity:.6">Sayfa v9 · <span id="kVer">kristal.js eski ya da yüklenmedi</span></p>
+    <p class="studio-foot" style="opacity:.6">Sayfa v10 · <span id="kVer">CRS ortak cüzdanı yükleniyor</span></p>
   </div>
 </div>
 
@@ -436,6 +438,6 @@
 <script src="js/identity.js?v=forevye-id-bridge-1"></script>
 <script src="js/core.js?v=f80068bd"></script>
 <script src="js/app.js?v=96dcfa3a"></script>
-<script src="js/kristal.js?v=d17e0541"></script>
+<script src="js/kristal.js?v=crs-bank-live-20261129-3"></script>
 </body>
 </html>

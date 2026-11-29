@@ -15,6 +15,8 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var S = blank(), creds = null, todayS = '', offline = false, busy = false, lastSync = 0, madeList = [], lastNo = '';
+  // Banka bakiyesi doğrulanmadan yerel önbellek hiçbir zaman canlı bakiye gibi gösterilmez.
+  var bankSynced = false, bankMessage = 'FOREVYE ID oturumu bekleniyor; ortak Banka bakiyesi henüz okunmadı.';
   var CACHE_KEY = 'mk_crs_bank_cache_v1';
 
   function blank() { return { id: '--------', bal: 0, earned: 0, gift: 0, spent: 0, days: 0, first: '', last: '', cam: '', pending: '', reqs: [], codes: [] }; }
@@ -72,6 +74,14 @@
 
   function apply(d) {
     if (d.s) S = norm(d.s);
+    if (d.bank && d.bank.linked === true) {
+      S.bal = Math.max(0, Number(d.bank.crystals || 0));
+      bankSynced = true;
+      bankMessage = 'FOREVYE ID hesabındaki Nexus Bank ortak CRS bakiyesi canlı eşitlendi.';
+    } else if (d.paymentSource === 'nexus_bank') {
+      bankSynced = true;
+      bankMessage = 'FOREVYE ID hesabındaki Nexus Bank ortak CRS bakiyesi güncellendi.';
+    }
     if (d.cfg) SCFG = d.cfg;
     if (d.today) todayS = d.today;
     offline = false;
@@ -88,14 +98,25 @@
     var ready = window.MKID && window.MKID.ready ? window.MKID.ready : Promise.resolve(false);
     return Promise.resolve(ready).then(function () {
       if (!window.MKID || !window.MKID.isAuthenticated()) {
-        offline = false; render();
+        offline = false; bankSynced = false;
+        bankMessage = 'Banka bakiyesini görmek ve kullanmak için FOREVYE ID ile giriş yap.';
+        render();
         if ($('idAccountStatus')) $('idAccountStatus').textContent = 'CRS ortak cüzdanı için FOREVYE ID ile giriş yapmalısın.';
         return null;
       }
-      return api('/sync', {}).then(function (d) { apply(d); render(); }, function (e) {
+      bankSynced = false; bankMessage = 'Nexus Bank ortak CRS bakiyesi okunuyor…'; render();
+      return api('/sync', {}).then(function (d) {
+        if (!d.bank || d.bank.linked !== true) {
+          bankSynced = false; bankMessage = 'Banka sunucusu canlı CRS bakiyesini doğrulamadı. Satın alma kapalı.';
+          render(); return;
+        }
+        apply(d); render();
+      }, function (e) {
+        bankSynced = false;
+        bankMessage = e.message || 'Banka ortak cüzdanına bağlanılamadı.';
         if (e.net || !e.status) offline = true;
         if (e.status === 429) toast(e.message);
-        if (e.status === 409 && e.data && e.data.code === 'bank_account_not_found') toast('Önce Nexus Banka’ya FOREVYE ID ile bir kez giriş yapıp hesap kurulumunu tamamla. Sonra Klima’ya dön.');
+        if (e.status === 409 && e.data && e.data.code === 'bank_account_not_found') toast('Bu FOREVYE ID için Banka hesabı bulunamadı. Aynı FOREVYE ID ile Nexus Banka’ya giriş yapıp hesabını oluştur; sonra Klima’ya dön.');
         else if (e.status && e.status !== 401) toast(e.message);
         render();
       });
@@ -222,7 +243,8 @@
     var pk = SCFG.packs[i]; if (!pk) return;
     var cam = $('kCamId').value.trim();
     S.cam = cam.slice(0, 60);
-    if (S.bal < pk.cost) { render(); return toast('Yetersiz kristal! Günlük giriş yaparak kristal biriktirmeye devam et.'); }
+    if (!bankSynced) return toast(bankMessage || 'Önce FOREVYE ID ile Banka bakiyeni eşitle.');
+    if (S.bal < pk.cost) { render(); return toast('Nexus Bank ortak CRS bakiyen yetersiz.'); }
     if (cam.length < 3) { $('kCamId').focus(); return toast('Önce ' + CFG.app + " ID'ni yaz."); }
     if (!confirm(pk.name + ' için ' + pk.cost + ' kristal harcanacak ve mail taslağı açılacak. Devam edilsin mi?')) return;
     api('/buy', { pack: i, cam: S.cam, idem: newIdem() }).then(function (d) {
@@ -239,31 +261,36 @@
     if ($('kVer')) $('kVer').textContent = 'CRS ortak cüzdan · Nexus Banka';
     if ($('kOldWrap')) $('kOldWrap').hidden = true;
     var idReady = !!(window.MKID && window.MKID.isAuthenticated && window.MKID.isAuthenticated());
-    $('kBal').textContent = S.bal;
+    $('kBal').textContent = bankSynced ? Math.floor(S.bal).toLocaleString('tr-TR') : '—';
+    if ($('kBankStatus')) {
+      $('kBankStatus').textContent = bankSynced ? bankMessage : (bankMessage || 'Banka bakiyesi doğrulanmadı.');
+      $('kBankStatus').setAttribute('data-synced', bankSynced ? 'true' : 'false');
+    }
+    if ($('kBankLogin')) $('kBankLogin').hidden = idReady;
     $('kId').textContent = S.id;
     if (document.activeElement !== $('kCamId')) $('kCamId').value = S.cam;
     $('kToday').textContent = (offline ? 'Sunucuya bağlanılamadı, son bilinen bakiye gösteriliyor. ' : '') +
-      (S.last && S.last === todayS ? 'Bugünkü giriş ödülün alındı (+' + SCFG.daily + '). ' : '') + 'Toplam giriş günü: ' + S.days + '.' + (S.gift ? ' Hediye kristal: ' + S.gift + '.' : '');
+      (S.last && S.last === todayS ? 'Bugünkü giriş ödülün alındı (+' + SCFG.daily + '). ' : '') + 'Toplam giriş günü: ' + S.days + '.' + (S.gift ? ' Hediye kristal toplamı: ' + S.gift + '.' : '');
 
     var box = $('kPacks'); box.textContent = '';
     SCFG.packs.forEach(function (pk, i) {
-      var ok = S.bal >= pk.cost;
+      var ok = bankSynced && S.bal >= pk.cost;
       var b = document.createElement('button');
       b.type = 'button'; b.className = 'setting-btn k-pack' + (ok ? '' : ' k-off');
-      b.setAttribute('aria-disabled', (ok && idReady) ? 'false' : 'true');
-      b.disabled = !idReady;
+      b.setAttribute('aria-disabled', (ok && idReady && bankSynced) ? 'false' : 'true');
+      b.disabled = !idReady || !bankSynced;
       var ic = document.createElement('span'); ic.className = 'ico'; ic.dataset.ico = 'gem'; ic.style.setProperty('--s', '22px');
       var tx = document.createElement('span'); tx.className = 'k-pack-tx';
       tx.appendChild(document.createTextNode(pk.name));
       var sm = document.createElement('small');
-      sm.textContent = !idReady ? 'Önce FOREVYE ID ile giriş yap' : (ok ? 'Paketi Al' : 'Yetersiz kristal · yaklaşık ' + Math.ceil((pk.cost - S.bal) / SCFG.daily) + ' gün daha');
+      sm.textContent = !idReady ? 'Önce FOREVYE ID ile giriş yap' : (!bankSynced ? 'Nexus Bank bakiyesi eşitleniyor / bağlantı gerekli' : (ok ? 'Ortak Banka bakiyesinden al' : 'Yetersiz kristal · yaklaşık ' + Math.ceil((pk.cost - S.bal) / SCFG.daily) + ' gün daha'));
       tx.appendChild(sm);
       var st = document.createElement('span'); st.className = 'state'; st.textContent = pk.cost + ' kristal';
       b.appendChild(ic); b.appendChild(tx); b.appendChild(st);
       b.addEventListener('click', function () { buy(i); });
       box.appendChild(b);
     });
-    $('kLow').hidden = S.bal >= Math.min.apply(null, SCFG.packs.map(function (p) { return p.cost; }));
+    $('kLow').hidden = !bankSynced || S.bal >= Math.min.apply(null, SCFG.packs.map(function (p) { return p.cost; }));
 
     var pr = pendingReq(), pb = $('kPending');
     pb.hidden = !pr;
@@ -303,6 +330,9 @@
     if (!$('storePage')) return;
     $('btnStore').addEventListener('click', openStore);
     $('storeBack').addEventListener('click', closeStore);
+    if ($('kBankLogin')) $('kBankLogin').addEventListener('click', function () {
+      if (window.MKID && typeof window.MKID.login === 'function') window.MKID.login().catch(function (e) { toast(e.message); });
+    });
     document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && $('storePage').classList.contains('show')) closeStore(); });
     $('kCamId').addEventListener('input', function () {
       if (!isOwnerWord(this.value)) return;

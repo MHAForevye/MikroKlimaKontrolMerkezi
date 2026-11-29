@@ -1,0 +1,47 @@
+[
+  {
+    "path": "YUKLEME-VE-DOGRULAMA.md",
+    "bytes": 2033,
+    "sha256": "bf4beae5465ebf2ff503b4baf14b484adb3c392915c1afa4ac0d25befa1b4aa7"
+  },
+  {
+    "path": "assets/crystal.svg",
+    "bytes": 2135,
+    "sha256": "8919d07355a9f61da88ed8fe0a1b768db6dbcea41e62a523f10c6939d3e7bdf1"
+  },
+  {
+    "path": "index.html",
+    "bytes": 35343,
+    "sha256": "919941e96c594468d1cc1f8587d2210b9fde6f604fd1cf497e3fdf7862b7ccc5"
+  },
+  {
+    "path": "js/identity.js",
+    "bytes": 6151,
+    "sha256": "ea601a7c524fb59464ea0a3d5cc7f370f0c0697a43f97198372d00531a56229e"
+  },
+  {
+    "path": "js/kristal.js",
+    "bytes": 22183,
+    "sha256": "c905881874ffc90e3b5d385da6d5eae733d8bb1bafd7df8765869195d4fcb83f"
+  },
+  {
+    "path": "tests/nexus-id.test.mjs",
+    "bytes": 31996,
+    "sha256": "5a96cc6bd13f5f133d643b6f1fb32880a73b6367b984c3d40fc09911f4bf2058"
+  },
+  {
+    "path": "worker/identity.js",
+    "bytes": 50469,
+    "sha256": "b1b5d843586f96b26cb2e43622f3a3efc23fe3d5cea87c570d55bf612a7e96e5"
+  },
+  {
+    "path": "worker/index.js",
+    "bytes": 60241,
+    "sha256": "3956b52819d20804946512ac2ce49b19ebb510ff587207423b71a62d6ac52816"
+  },
+  {
+    "path": "worker/nexus.js",
+    "bytes": 73708,
+    "sha256": "4c2a61c0a52e0db46bb21d4b2d51bc6707a1c297c4c3dce6f45a2872e1bfcf08"
+  }
+]
