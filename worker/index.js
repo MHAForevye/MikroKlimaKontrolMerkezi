@@ -26,8 +26,9 @@ const CFG = {
   },
   // Retro Camera fiyatları ürün sahibi tarafından belirlenir; boş plan listesi satışın kapalı olduğu anlamına gelir.
   retro: {
+    maxDevices: 2,
     tiers: [{ id: 'premium', name: 'Retro Camera Premium', short: 'Premium' }],
-    plans: [] // Örn. { tier: 'premium', days: 7, cost: GERCEK_KRS_FIYATI } — fiyat uydurulmaz.
+    plans: [{ tier: 'premium', days: 3, cost: 250 }, { tier: 'premium', days: 7, cost: 500 }] // Zamanlayıcı Premium ile aynı standart tarife.
   },
   // Zamanlayıcı geçişleri: Plus / Premium, 3 ya da 7 gün. Fiyatlar BURADA ve sadece burada belirlenir; tarayıcının gönderdiği tutar hiç kullanılmaz.
   zaman: {
@@ -41,6 +42,11 @@ const CFG = {
       { tier: 'premium', days: 3, cost: 250 }, { tier: 'premium', days: 7, cost: 500 }
     ]
   },
+  // Yeni uygulama ürünleri yalnızca gerçek Plus/Premium işlevi ve istemci kilidi hazır olduğunda eklenir.
+  // İstemciden fiyat alınmaz; ürün, fiyat ve süre yalnızca bu Worker tarifesinden gelir.
+  appSubscriptions: [
+    { app: 'cevaplar-kitabi', name: 'Cevaplar Kitabı', tiers: ['plus'], features: 'Günlük 5 açılış sınırının kaldırılması ve gizli Plus sayfası' }
+  ],
   // Hediye kartı: kristal kartla başka hesaba/cihaza taşınır. Tutar, şablon sayısı ve güvenlik ayarları sadece burada belirlenir.
   cards: {
     min: 10, max: 100000,   // bir kartın tutarı (kristal)
@@ -138,16 +144,19 @@ async function isAdmin(req, env) {
 }
 
 /* ===== Durum ===== */
+const RETRO_SCHEMA_OK = new WeakSet();
 async function state(env, id, extra) {
+  await ensureRetroPassSchema(env);
   const u = await env.DB.prepare('SELECT id,bal,earned,gift,spent,days,first,last,cam,pending FROM users WHERE id=?').bind(id).first();
   const reqs = (await env.DB.prepare('SELECT no,pack,cost,t,cam,status FROM reqs WHERE uid=? ORDER BY created DESC LIMIT 20').bind(id).all()).results || [];
   const codes = (await env.DB.prepare('SELECT code AS c, n, t FROM codes WHERE to_id=? AND used_at IS NOT NULL ORDER BY used_at DESC LIMIT 30').bind(id).all()).results || [];
   const sk = await env.DB.prepare('SELECT n,best,shield,paid,last FROM streak WHERE uid=?').bind(id).first();
   const passes = (await env.DB.prepare('SELECT code AS c, tier, days, cost, t, used_at AS used, exp FROM passes WHERE uid=? ORDER BY created DESC LIMIT 20').bind(id).all()).results || [];
   const zpasses = (await env.DB.prepare('SELECT code AS c, tier, days, cost, t, used_at AS used, exp FROM zpasses WHERE uid=? ORDER BY created DESC LIMIT 20').bind(id).all()).results || [];
+  const rpasses = (await env.DB.prepare('SELECT code AS c, tier, days, cost, t, used_at AS used, exp FROM rpasses WHERE uid=? ORDER BY created DESC LIMIT 20').bind(id).all()).results || [];
   return Object.assign({
-    ok: 1, s: Object.assign({}, u, { reqs: reqs.reverse(), codes, passes, zpasses, streak: sk || { n: 0, best: 0, shield: 0, paid: 0, last: '' } }),
-    cfg: { daily: CFG.daily, packs: CFG.packs, streak: { every: CFG.streakEvery, bonus: CFG.streakBonus }, mantar: { days: CFG.mantar.days, tiers: CFG.mantar.tiers }, zaman: { tiers: CFG.zaman.tiers, plans: CFG.zaman.plans, save7: zSave7() }, cards: { min: CFG.cards.min, max: CFG.cards.max, templates: CFG.cards.templates, validMonths: CFG.cards.validMonths, maxActive: CFG.cards.maxActive } }, today: today(), now: nowSec()
+    ok: 1, s: Object.assign({}, u, { reqs: reqs.reverse(), codes, passes, zpasses, rpasses, streak: sk || { n: 0, best: 0, shield: 0, paid: 0, last: '' } }),
+    cfg: { daily: CFG.daily, packs: CFG.packs, streak: { every: CFG.streakEvery, bonus: CFG.streakBonus }, mantar: { days: CFG.mantar.days, tiers: CFG.mantar.tiers }, zaman: { tiers: CFG.zaman.tiers, plans: CFG.zaman.plans, save7: zSave7() }, retro: { tiers: CFG.retro.tiers, plans: CFG.retro.plans }, cards: { min: CFG.cards.min, max: CFG.cards.max, templates: CFG.cards.templates, validMonths: CFG.cards.validMonths, maxActive: CFG.cards.maxActive } }, today: today(), now: nowSec()
   }, extra || {});
 }
 async function addLog(env, uid, kind, delta, ref) {
@@ -444,9 +453,14 @@ async function passBuy(req, env, u, b) {
 /* Açık uçlar (hesapsız, kodun kendisi anahtar): her uygulamanın kendi tablosu, adı, izin verilen adresi ve imza anahtarı var. */
 const APPS = {
   mp: { app: 'mantarpano', label: 'Mantar Pano', table: 'passes', rl: ['pact', 'pver'], plan: id => id === 'unl' ? 'unlimited' : 'pro', origin: 'MP_ORIGIN', key: 'MP_SIGN_KEY', maxDev: () => CFG.mantar.maxDevices },
-  zp: { app: 'zamanlayici', label: 'Zamanlayıcı', table: 'zpasses', rl: ['zact', 'zver'], plan: id => id, origin: 'ZP_ORIGIN', key: 'ZP_SIGN_KEY', maxDev: () => CFG.zaman.maxDevices }
+  zp: { app: 'zamanlayici', label: 'Zamanlayıcı', table: 'zpasses', rl: ['zact', 'zver'], plan: id => id, origin: 'ZP_ORIGIN', key: 'ZP_SIGN_KEY', maxDev: () => CFG.zaman.maxDevices },
+  retro: { app: 'retro', label: 'Retro Camera', table: 'rpasses', rl: ['ract', 'rver'], plan: () => 'premium', origin: 'RETRO_ORIGIN', key: 'RETRO_SIGN_KEY', maxDev: () => CFG.retro.maxDevices }
 };
-const OPEN = { '/api/mantarpano/redeem': APPS.mp, '/api/mantarpano/verify': APPS.mp, '/api/zamanlayici/redeem': APPS.zp, '/api/zamanlayici/verify': APPS.zp };
+const OPEN = {
+  '/api/mantarpano/redeem': APPS.mp, '/api/mantarpano/verify': APPS.mp,
+  '/api/zamanlayici/redeem': APPS.zp, '/api/zamanlayici/verify': APPS.zp,
+  '/api/retro/redeem': APPS.retro, '/api/retro/verify': APPS.retro
+};
 const openOf = path => OPEN[path] || null;
 /* İzin verilen adres: tek değer ya da virgülle liste (sadece alan adı). Boşsa *. Listede istekteki adres varsa o, yoksa ilki. */
 function pickOrigin(val, reqOrigin) {
@@ -455,7 +469,11 @@ function pickOrigin(val, reqOrigin) {
   return l.length > 1 && l.includes(reqOrigin) ? reqOrigin : l[0];
 }
 /* Zamanlayıcı ZP_ORIGIN doluysa: panel değeri + koda gömülü iki GitHub hesabı (worker/origins.js). Boşsa eskisi gibi * (açık uç). */
-const specOrigins = (env, spec) => spec === APPS.zp && String(env.ZP_ORIGIN || '').trim() ? withPinned(env.ZP_ORIGIN).join(',') : (spec && env[spec.origin]);
+const specOrigins = (env, spec) => {
+  if (spec === APPS.zp && String(env.ZP_ORIGIN || '').trim()) return withPinned(env.ZP_ORIGIN).join(',');
+  if (spec === APPS.retro && String(env.RETRO_ORIGIN || '').trim()) return withPinned(env.RETRO_ORIGIN).join(',');
+  return spec && env[spec.origin];
+};
 const corsOf = (env, spec, reqOrigin) => ({ 'Access-Control-Allow-Origin': pickOrigin(specOrigins(env, spec), reqOrigin), 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-MK-Admin', 'Access-Control-Max-Age': '86400', 'Vary': 'Origin' });
 const withCors = (r, h) => { Object.entries(h).forEach(([k, v]) => r.headers.set(k, v)); return r; };
 
@@ -489,6 +507,7 @@ async function mpToken(env, row, device, spec) {
 
 async function mantarRedeem(req, env, b, verify, spec) {
   spec = spec || APPS.mp;
+  if (spec === APPS.retro) await ensureRetroPassSchema(env);
   const ip = req.headers.get('CF-Connecting-IP') || 'x', name = spec.rl[verify ? 1 : 0], max = verify ? CFG.passVerPer10m : CFG.passActPer10m;
   await rlBump(env, name, ip);
   // yenileme kontrolünde sınır aşımı 503 döner: istemci 5xx'i "ağ sorunu" sayar ve premium'u kapatmaz
@@ -549,6 +568,54 @@ async function adminZPass(env, b) {
 }
 async function adminZPasses(env) {
   const rows = (await env.DB.prepare("SELECT code AS c, tier, days, t, used_at AS used, exp FROM zpasses WHERE uid='' ORDER BY created DESC LIMIT 30").all()).results || [];
+  return json({ ok: 1, passes: rows });
+}
+
+async function ensureRetroPassSchema(env) {
+  if (RETRO_SCHEMA_OK.has(env.DB)) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS rpasses (
+    code TEXT PRIMARY KEY, uid TEXT NOT NULL, tier TEXT NOT NULL, days INTEGER NOT NULL,
+    cost INTEGER NOT NULL DEFAULT 0, t TEXT NOT NULL, created INTEGER NOT NULL,
+    used_at INTEGER, exp INTEGER NOT NULL DEFAULT 0, devs TEXT NOT NULL DEFAULT ''
+  )`).run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS rpasses_uid_created ON rpasses(uid,created DESC)').run();
+  RETRO_SCHEMA_OK.add(env.DB);
+}
+async function rBuy(req, env, u, b) {
+  await ensureRetroPassSchema(env);
+  await rlBump(env, 'rbuy', u.id);
+  if ((await rlCount(env, 'rbuy', u.id)) > CFG.buyPer10m) return tooMany();
+  const days = Number(b.days), tier = String(b.tier || '');
+  const plan = Number.isInteger(days) ? CFG.retro.plans.find(x => x.tier === tier && x.days === days) : null;
+  if (!plan) return fail('Geçersiz Retro Camera paketi.');
+  const code = rndStr(13, AB), t = stamp();
+  const up = await env.DB.prepare('UPDATE users SET bal=bal-?,spent=spent+? WHERE id=? AND bal>=?').bind(plan.cost, plan.cost, u.id, plan.cost).run();
+  if (!up.meta.changes) return fail('Yetersiz kristal.', 400, await state(env, u.id));
+  try {
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO rpasses(code,uid,tier,days,cost,t,created) VALUES(?,?,?,?,?,?,?)').bind(code, u.id, plan.tier, plan.days, plan.cost, t, nowSec()),
+      env.DB.prepare('INSERT INTO log(uid,kind,delta,ref,t) VALUES(?,?,?,?,?)').bind(u.id, 'rpass', -plan.cost, plan.tier + ':' + plan.days + ':' + code, t)
+    ]);
+  } catch (_) {
+    await env.DB.prepare('UPDATE users SET bal=bal+?,spent=MAX(0,spent-?) WHERE id=?').bind(plan.cost, plan.cost, u.id).run();
+    return fail('Kod oluşturulamadı; kristalin iade edildi.', 500);
+  }
+  return json(await state(env, u.id, { rpass: { c: code, tier: plan.tier, days: plan.days, cost: plan.cost, t } }));
+}
+
+async function adminRPass(env, b) {
+  await ensureRetroPassSchema(env);
+  const tr = CFG.retro.tiers.find(t => t.id === String(b.tier || ''));
+  const days = toInt(b.days == null || b.days === '' ? 7 : b.days, 1, 365);
+  if (!tr) return fail('Paket: premium olmalı.');
+  if (days === null) return fail('Gün sayısı 1 ile 365 arasında olmalı.');
+  const code = rndStr(13, AB);
+  await env.DB.prepare("INSERT INTO rpasses(code,uid,tier,days,cost,t,created) VALUES(?,?,?,?,0,?,?)").bind(code, '', tr.id, days, stamp(), nowSec()).run();
+  return json({ ok: 1, code, tier: tr.id, name: tr.name, days });
+}
+async function adminRPasses(env) {
+  await ensureRetroPassSchema(env);
+  const rows = (await env.DB.prepare("SELECT code AS c, tier, days, t, used_at AS used, exp FROM rpasses WHERE uid='' ORDER BY created DESC LIMIT 30").all()).results || [];
   return json({ ok: 1, passes: rows });
 }
 
@@ -661,6 +728,14 @@ function subscriptionCatalog() {
    name:(tier.name||'Retro Camera Premium')+' · '+p.days+' gün',price:p.cost,
    durationSec:p.days*86400,durationLabel:p.days+' gün',
    image:'/assets/subscriptions/retro-camera.png',description:'Retro Camera Premium özellikleri'});
+ }
+ const standardPlans = [{tier:'plus',days:3,cost:100},{tier:'plus',days:7,cost:200},{tier:'premium',days:3,cost:250},{tier:'premium',days:7,cost:500}];
+ for (const app of (CFG.appSubscriptions || [])) for (const plan of standardPlans) {
+  if (!app.tiers.includes(plan.tier)) continue;
+  out.push({id:app.app+'-'+plan.tier+'-'+plan.days,app:app.app,appName:app.name,tier:plan.tier,
+   name:app.name+' '+(plan.tier==='plus'?'Plus':'Premium')+' · '+plan.days+' gün',
+   price:plan.cost,durationSec:plan.days*86400,durationLabel:plan.days+' gün',
+   image:'/assets/subscriptions/'+app.app+'.png',description:app.features});
  }
  return out;
 }
@@ -814,7 +889,7 @@ async function route(req, env) {
   if (b === null) return fail('İstek çok büyük.', 413);
   if (open) return mantarRedeem(req, env, b, path.endsWith('/verify'), open);
 
-  if (path.startsWith('/api/npass/') || path.startsWith('/api/mikro-klima/id/')) return NEX.handle(path, req, env, b);
+  if (path.startsWith('/api/npass/') || path.startsWith('/api/mikro-klima/id/') || path.startsWith('/api/app/id/subscriptions/')) return NEX.handle(path, req, env, b);
   if (path.startsWith('/api/timer-reward/')) {
     // Tek kimlik kaynağı FOREVYE ID'dir. Ödül hesabı doğrudan Nexus Banka'nın
     // id_links -> crystal_holdings tablolarına bağlanır; yedek anahtar/np_links kullanılmaz.
@@ -839,6 +914,8 @@ async function route(req, env) {
       case '/api/admin/passes': return adminPasses(env);
       case '/api/admin/zpass': return adminZPass(env, b);
       case '/api/admin/zpasses': return adminZPasses(env);
+      case '/api/admin/rpass': return adminRPass(env, b);
+      case '/api/admin/rpasses': return adminRPasses(env);
     }
     return fail('Bulunamadı.', 404);
   }
@@ -849,6 +926,7 @@ async function route(req, env) {
     case '/api/buy': return buy(req, env, u, b);
     case '/api/pass/buy': return passBuy(req, env, u, b);
     case '/api/zpass/buy': return zBuy(req, env, u, b);
+    case '/api/rpass/buy': return rBuy(req, env, u, b);
     case '/api/subscriptions/catalog':
     case '/api/subscriptions/state':
     case '/api/subscriptions/purchase':

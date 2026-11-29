@@ -31,6 +31,8 @@ database_id = "a4576ecf-eead-4f1a-9cbf-ae0f6f79ccc6"   # npx wrangler d1 create 
 [vars]
 EMAIL_FROM = "FOREVYE ID <forevye@gmail.com>"   # Brevo > Senders bölümünde doğrulanmış adres (artık gerçek adres: deploy panel değerini bozmaz)
 MARKET_ORIGIN = "https://mhaforevye.github.io,https://frovyes.github.io"
+MP_ORIGIN = "https://frovyes.github.io"
+RETRO_ORIGIN = "https://mhaforevye.github.io"
 ZP_ORIGIN = "https://frovyes.github.io,https://mhaforevye.github.io"
 NEXUS_BANK_API_URL = "https://forevye-nexus.forevyenexus.workers.dev"
 # FOREVYE ID arayuzu: bu repo mhaforevye.github.io/forevye-id/ altinda yayinlaniyor.

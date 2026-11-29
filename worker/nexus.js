@@ -929,6 +929,18 @@ export function makeNexus(c) {
       if (path === '/api/mikro-klima/id/admin/done') return climateIdAdmin(req, env, a, b, 'done');
       return fail('Bulunamadı.', 404);
     }
+    // Her kayıtlı FOREVYE uygulaması kendi app-scoped ID jetonuyla yalnızca
+    // abonelik kataloğu/durumu/satın alma uçlarına erişebilir. Nexus Pass'in
+    // kimliği veya başka bir uygulamanın jetonu burada kabul edilmez.
+    if (path.startsWith('/api/app/id/subscriptions/')) {
+      const parts = path.split('/').filter(Boolean);
+      const appId = parts[4] || '';
+      const action = parts[5] || '';
+      if (!/^[a-z0-9-]{2,40}$/.test(appId) || !['catalog','state','purchase','auto-renew'].includes(action)) return fail('Abonelik yolu geçersiz.', 404);
+      const appSession = await c.appAuth(env, req, appId);
+      if (!appSession) return fail('FOREVYE ID uygulama oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });
+      return idSubscriptionApi(req, env, appSession, b, '/api/subscriptions/' + action);
+    }
     if (path.startsWith('/api/npass/id/')) {
       const a = await c.appAuth(env, req, 'nexus-pass');
       if (!a) return fail('FOREVYE ID oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });

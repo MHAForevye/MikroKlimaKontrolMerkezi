@@ -87,6 +87,23 @@ CREATE TABLE IF NOT EXISTS zpasses (
   exp     INTEGER NOT NULL DEFAULT 0,     -- bitiş (unix sn), ilk kullanımda yazılır
   devs    TEXT NOT NULL DEFAULT ''        -- bağlı cihaz kimlikleri (virgülle), en fazla CFG.zaman.maxDevices
 );
+
+
+-- Retro Camera Premium geçiş kodları (zpasses ile aynı sözleşme, ayrı tablo ve app kimliği).
+CREATE TABLE IF NOT EXISTS rpasses (
+  code TEXT PRIMARY KEY,
+  uid TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  days INTEGER NOT NULL,
+  cost INTEGER NOT NULL DEFAULT 0,
+  t TEXT NOT NULL,
+  created INTEGER NOT NULL,
+  used_at INTEGER,
+  exp INTEGER NOT NULL DEFAULT 0,
+  devs TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS rpasses_uid_created ON rpasses(uid, created DESC);
+
 CREATE INDEX IF NOT EXISTS zpasses_uid ON zpasses(uid, created);
 
 -- Hediye kartları (kristal kartı): 8 haneli no + 3 haneli CVV + SKT (AA/YY) ile bozdurulur. Kristal oluşturanın hesabından kart oluşturulurken düşer. Tekrar çalıştırmak güvenlidir.

@@ -50,7 +50,13 @@ export const ID_CFG = {
     { id: 'mikro-forge', name: 'Mikro Forge', description: 'Kod ve proje üretim çalışma alanı.', category: 'uretkenlik', scopes: ['kimlik'] },
     { id: 'mikro-fraktal', name: 'Mikro Fraktal', description: 'Etkileşimli fraktal çizim ve keşif aracı.', category: 'uretkenlik', scopes: ['kimlik'] },
     { id: 'mikro-test', name: 'Mikro Test', description: 'Cihaz ve tarayıcı tanılama aracı.', category: 'araclar', scopes: ['kimlik'] },
-    { id: 'mikro-klima', name: 'Mikro-Klima', scopes: ['kimlik', 'bakiye'] }
+    { id: 'mikro-klima', name: 'Mikro-Klima', scopes: ['kimlik', 'bakiye'] },
+    { id: 'mikro-dosya-merkezi', name: 'Mikro Dosya Merkezi', scopes: ['kimlik'] },
+    { id: 'mikro-fark', name: 'Mikro Fark', scopes: ['kimlik'] },
+    { id: 'mikro-barkod', name: 'Mikro Barkod', scopes: ['kimlik'] },
+    { id: 'mikro-element', name: 'Mikro Element', scopes: ['kimlik'] },
+    { id: 'mikro-plan', name: 'Mikro Plan', scopes: ['kimlik'] },
+    { id: 'nexus-gosel', name: 'Nexus Görsel', scopes: ['kimlik'] }
   ]
 };
 const H = 3600e3, D = 24 * H, te = new TextEncoder();
@@ -479,7 +485,15 @@ export function makeIdentity(c) {
     ['mikro-fraktal', ['mikro_fraktal/', 'mikro-fraktal/']],
     ['print', ['mikro_baski/', 'mikro-baski/']],
     ['mikro-test', ['mikro_test/', 'mikro-test/']],
-    ['retro-camera', ['retro-camera/']]
+    ['retro-camera', ['retro-camera/']],
+    ['mantar-pano', ['mantarpano/']],
+    ['zamanlayici', ['zamanlayici/']],
+    ['mikro-dosya-merkezi', ['Mikro_Dosya_Merkezi/', 'mikro-dosya-merkezi/']],
+    ['mikro-fark', ['Mikro_Fark/', 'mikro-fark/']],
+    ['mikro-barkod', ['mikro_barkod/', 'mikro-barkod/']],
+    ['mikro-element', ['mikro_element/', 'mikro-element/']],
+    ['mikro-plan', ['mikro_plan/', 'mikro-plan/']],
+    ['nexus-gosel', ['nexus-gosel/']]
   ];
   for (const [app, paths] of APP_PAGE_PATHS) {
     for (const origin of ['https://frovyes.github.io', 'https://mhaforevye.github.io']) {

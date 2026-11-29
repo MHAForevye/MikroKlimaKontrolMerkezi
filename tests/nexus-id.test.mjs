@@ -445,3 +445,69 @@ test('Mikro-Klima ID CRS: eski bakiye tek sefer Banka’ya taşınır, günlük 
     assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM np_links').get().n, 0, 'Klima hesabı Pass bağlantı tablosuna dokunmadı');
   } finally { globalThis.fetch = nativeFetch; }
 });
+
+
+async function scopedAppSession(env, call, app, redirect, email) {
+  await call('/identity/register', { email, password: 'AppScopedParola123' });
+  await call('/identity/email/verify', { email, code: lastCode(env) });
+  const login = await call('/identity/login', { email, password: 'AppScopedParola123' });
+  const H = { Authorization: 'Bearer ' + login.j.accessToken };
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const auth = await call('/identity/authorize', { app, redirect, state: 'scoped-state-123456', challenge }, H);
+  assert.equal(auth.s, 200, JSON.stringify(auth.j));
+  const code = new URL(auth.j.redirect).searchParams.get('code');
+  const exchange = await call('/identity/token/exchange', { code, verifier, app, redirect, tokens: true });
+  assert.equal(exchange.s, 200, JSON.stringify(exchange.j));
+  return { H: { Authorization: 'Bearer ' + exchange.j.accessToken } };
+}
+
+test('uygulama kapsamlı ID aboneliği: app token yalnız kendi uygulama yolunda kristal ile satın alır', { skip }, async () => {
+  const { env, call } = await setup();
+  env.NEXUS_BANK_API_URL = 'https://bank.test';
+  const originalFetch = globalThis.fetch;
+  let crystals = 1000;
+  globalThis.fetch = async (url, options) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/ext/crystal/account') return new Response(JSON.stringify({ ok: true, crystals }), { status: 200 });
+    if (path === '/api/ext/crystal/spend') {
+      const body = JSON.parse(options.body || '{}');
+      const cost = Math.round(Number(body.qty || 0) / 10000);
+      if (cost > crystals) return new Response(JSON.stringify({ ok: false, error: { code: 'insufficient', message: 'Yetersiz kristal.' } }), { status: 400 });
+      crystals -= cost;
+      return new Response(JSON.stringify({ ok: true, crystals }), { status: 200 });
+    }
+    throw new Error('Beklenmeyen Banka isteği: ' + url);
+  };
+  try {
+    const id = await scopedAppSession(env, call, 'cevaplar-kitabi', 'https://frovyes.github.io/cevaplar-kitabi/', 'cevaplar-app@example.com');
+    const catalog = await call('/api/app/id/subscriptions/cevaplar-kitabi/catalog', {}, id.H);
+    assert.equal(catalog.s, 200, JSON.stringify(catalog.j));
+    assert.ok(catalog.j.products.some(p => p.id === 'cevaplar-kitabi-plus-3'));
+    const bought = await call('/api/app/id/subscriptions/cevaplar-kitabi/purchase', {
+      product_id: 'cevaplar-kitabi-plus-3', periods: 1, idem: 'cevaplar-app-idem-0001'
+    }, id.H);
+    assert.equal(bought.s, 201, JSON.stringify(bought.j));
+    assert.equal(bought.j.paymentSource, 'nexus_bank');
+    assert.ok(bought.j.subscriptions.some(s => s.app === 'cevaplar-kitabi' && s.tier === 'plus' && s.active));
+    assert.equal(crystals, 900);
+    const mId = await scopedAppSession(env, call, 'mantar-pano', 'https://frovyes.github.io/mantarpano/', 'mantar-app@example.com');
+    const mCatalog = await call('/api/app/id/subscriptions/mantar-pano/catalog', {}, mId.H);
+    assert.equal(mCatalog.s, 200, JSON.stringify(mCatalog.j));
+    assert.ok(mCatalog.j.products.some(p => p.id === 'mantar-pro' && p.app === 'mantarpano'));
+    const zId = await scopedAppSession(env, call, 'zamanlayici', 'https://mhaforevye.github.io/zamanlayici/', 'zaman-app@example.com');
+    const zCatalog = await call('/api/app/id/subscriptions/zamanlayici/catalog', {}, zId.H);
+    assert.equal(zCatalog.s, 200, JSON.stringify(zCatalog.j));
+    assert.ok(zCatalog.j.products.some(p => p.id === 'timer-plus-3' && p.app === 'zamanlayici'));
+    const rId = await scopedAppSession(env, call, 'retro-camera', 'https://mhaforevye.github.io/retro-camera/', 'retro-app@example.com');
+    const rCatalog = await call('/api/app/id/subscriptions/retro-camera/catalog', {}, rId.H);
+    assert.equal(rCatalog.s, 200, JSON.stringify(rCatalog.j));
+    assert.ok(rCatalog.j.products.some(p => p.id === 'retro-premium-3' && p.app === 'retro'));
+    const fileId = await scopedAppSession(env, call, 'mikro-dosya-merkezi', 'https://mhaforevye.github.io/Mikro_Dosya_Merkezi/', 'file-center-app@example.com');
+    assert.equal((await call('/api/app/id/subscriptions/mikro-dosya-merkezi/state', {}, fileId.H)).s, 200);
+    const diffId = await scopedAppSession(env, call, 'mikro-fark', 'https://mhaforevye.github.io/Mikro_Fark/', 'mikro-fark-app@example.com');
+    assert.equal((await call('/api/app/id/subscriptions/mikro-fark/state', {}, diffId.H)).s, 200);
+    const wrong = await call('/api/app/id/subscriptions/mikro-simulasyon/state', {}, id.H);
+    assert.equal(wrong.s, 401, 'bir uygulamanın app tokenı diğer uygulamada geçmez');
+  } finally { globalThis.fetch = originalFetch; }
+});
