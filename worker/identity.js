@@ -43,6 +43,13 @@ export const ID_CFG = {
     { id: 'mantar-pano', name: 'Mantar Pano', scopes: ['kimlik'] },
     { id: 'nexus-pass', name: 'Nexus Pass', scopes: ['kimlik', 'bakiye'] },
     { id: 'zamanlayici', name: 'Zamanlayıcı', scopes: ['kimlik', 'bakiye'] },
+    { id: 'mikro-qr', name: 'MikroQR', description: 'QR kodlarını tasarla ve görsellere yerleştir.', category: 'uretkenlik', scopes: ['kimlik'] },
+    { id: 'nexus-gorsel', name: 'Nexus Görsel', description: 'Görselleri sıkıştır, boyutlandır ve temizle.', category: 'uretkenlik', scopes: ['kimlik'] },
+    { id: 'mikro-simulasyon', name: 'Mikro Simülasyon', description: 'Etkileşimli fizik ve sistem simülasyonları.', category: 'egitim', scopes: ['kimlik'] },
+    { id: 'cevaplar-kitabi', name: 'Cevaplar Kitabı', description: 'Rastgele cevaplar ve görsel kartlar.', category: 'eglence', scopes: ['kimlik'] },
+    { id: 'mikro-forge', name: 'Mikro Forge', description: 'Kod ve proje üretim çalışma alanı.', category: 'uretkenlik', scopes: ['kimlik'] },
+    { id: 'mikro-fraktal', name: 'Mikro Fraktal', description: 'Etkileşimli fraktal çizim ve keşif aracı.', category: 'uretkenlik', scopes: ['kimlik'] },
+    { id: 'mikro-test', name: 'Mikro Test', description: 'Cihaz ve tarayıcı tanılama aracı.', category: 'araclar', scopes: ['kimlik'] },
     { id: 'mikro-klima', name: 'Mikro-Klima', scopes: ['kimlik'] }
   ]
 };
@@ -347,7 +354,7 @@ export function makeIdentity(c) {
     },
     async apps(env, req) {
       const { u } = await need(env, req), m = j(u.apps) || {};
-      return json(ID_CFG.apps.map(a => { const x = m[a.id] || { connected: false, displayName: '' }; return { id: a.id, name: a.name, scopes: a.scopes, connected: !!x.connected, displayName: x.displayName || '' }; }));
+      return json(ID_CFG.apps.map(a => { const x = m[a.id] || { connected: false, displayName: '' }; return { id: a.id, name: a.name, description: a.description || '', category: a.category || 'diger', scopes: a.scopes, connected: !!x.connected, displayName: x.displayName || '' }; }));
     },
     async appEdit(env, req, id, method, b) {
       const { u } = await need(env, req), m = j(u.apps) || {};
@@ -459,6 +466,25 @@ export function makeIdentity(c) {
     ['sanal-banka', 'https://forevye-nexus.forevyenexus.workers.dev/api/auth/id/callback'],
     ['nexus-pass', 'https://mhaforevye.github.io/nexus-pass/']
   ];
+  // FOREVYE araçlarının GitHub Pages dönüş adresleri tam URL ile sabitlenir.
+  // Bu iki origin, worker/origins.js içindeki mevcut CORS allowlist'i ile aynıdır.
+  // Repo adı varyantları yalnızca bu paket içindeki gerçek proje adlarını kapsar; joker eşleşme yoktur.
+  const APP_PAGE_PATHS = [
+    ['mikro-qr', ['MikroQR/', 'mikroqr/', 'mikro-qr/', 'MikroQR/yerlestirici/', 'mikroqr/yerlestirici/', 'mikro-qr/yerlestirici/']],
+    ['nexus-gorsel', ['nexus-gorsel/']],
+    ['mikro-simulasyon', ['mikro_simulasyon/', 'mikro-simulasyon/']],
+    ['cevaplar-kitabi', ['cevaplar-kitabi/']],
+    ['mikro-forge', ['mikro_forge/', 'mikro-forge/']],
+    ['mikro-fraktal', ['mikro_fraktal/', 'mikro-fraktal/']],
+    ['print', ['mikro_baski/', 'mikro-baski/']],
+    ['mikro-test', ['mikro_test/', 'mikro-test/']],
+    ['retro-camera', ['retro-camera/']]
+  ];
+  for (const [app, paths] of APP_PAGE_PATHS) {
+    for (const origin of ['https://frovyes.github.io', 'https://mhaforevye.github.io']) {
+      for (const path of paths) PINNED_REDIRECTS.push([app, origin + '/' + path]);
+    }
+  }
   const redirectsOf = (env, app) => {
     const configured = String(env.ID_REDIRECTS || '').split(',').map(x => x.trim()).filter(Boolean)
       .map(x => { const i = x.indexOf('='); return [x.slice(0, i), x.slice(i + 1)]; })

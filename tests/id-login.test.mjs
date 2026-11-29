@@ -204,6 +204,38 @@ test('Zamanlayıcı: iki ayrı GitHub Pages hesabı için tam callback allowlist
   }
 });
 
+const FOREVYE_TOOL_REDIRECTS = [];
+const FOREVYE_TOOL_PATHS = [
+  ['mikro-qr', ['MikroQR/', 'mikroqr/', 'MikroQR/yerlestirici/', 'mikroqr/yerlestirici/']],
+  ['nexus-gorsel', ['nexus-gorsel/']],
+  ['mikro-simulasyon', ['mikro_simulasyon/', 'mikro-simulasyon/']],
+  ['cevaplar-kitabi', ['cevaplar-kitabi/']],
+  ['mikro-forge', ['mikro_forge/', 'mikro-forge/']],
+  ['mikro-fraktal', ['mikro_fraktal/', 'mikro-fraktal/']],
+  ['print', ['mikro_baski/', 'mikro-baski/']],
+  ['mikro-test', ['mikro_test/', 'mikro-test/']],
+  ['retro-camera', ['retro-camera/']]
+];
+for (const [app, paths] of FOREVYE_TOOL_PATHS) {
+  for (const origin of ['https://frovyes.github.io', 'https://mhaforevye.github.io']) {
+    for (const path of paths) FOREVYE_TOOL_REDIRECTS.push([app, origin + '/' + path]);
+  }
+}
+test('FOREVYE araçları: ortak ID katalog kaydı ve Pages PKCE callback allowlist', { skip }, async () => {
+  const { call, env } = await setup(), u = await mkUser(env, call);
+  delete env.ID_REDIRECTS; // Yeni araçlar sabit allowlist ile çalışmalı; panel değişkenine bağımlı değil.
+  const catalog = await call('/identity/apps', undefined, u.H, 'GET');
+  for (const id of ['mikro-qr', 'nexus-gorsel', 'mikro-simulasyon', 'cevaplar-kitabi', 'mikro-forge', 'mikro-fraktal', 'mikro-test', 'print', 'retro-camera']) {
+    assert.ok(catalog.j.some(x => x.id === id), id + ' FOREVYE ID uygulama listesinde bulunmalı');
+  }
+  for (const [app, redirect] of FOREVYE_TOOL_REDIRECTS) {
+    const info = await call('/identity/authorize/info', { app, redirect }, u.H);
+    assert.equal(info.s, 200, app + ' callback allowlistte olmalı: ' + redirect + ' — ' + JSON.stringify(info.j));
+  }
+  const bad = await call('/identity/authorize/info', { app: 'mikro-qr', redirect: 'https://evil.example/MikroQR/' }, u.H);
+  assert.equal(bad.j.code, 'BAD_REDIRECT', 'izin dışı başka origin reddedilir');
+});
+
 test('Sabitlenmiş yönlendirme: panelde ID_REDIRECTS olmasa da sanal-banka ve nexus-pass çalışır', { skip }, async () => {
   const { call, user, env } = await setup(), u = await mkUser(env, call);
   delete env.ID_REDIRECTS;   // panelde silinmiş / hiç girilmemiş gibi
