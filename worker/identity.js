@@ -50,7 +50,7 @@ export const ID_CFG = {
     { id: 'mikro-forge', name: 'Mikro Forge', description: 'Kod ve proje üretim çalışma alanı.', category: 'uretkenlik', scopes: ['kimlik'] },
     { id: 'mikro-fraktal', name: 'Mikro Fraktal', description: 'Etkileşimli fraktal çizim ve keşif aracı.', category: 'uretkenlik', scopes: ['kimlik'] },
     { id: 'mikro-test', name: 'Mikro Test', description: 'Cihaz ve tarayıcı tanılama aracı.', category: 'araclar', scopes: ['kimlik'] },
-    { id: 'mikro-klima', name: 'Mikro-Klima', scopes: ['kimlik'] }
+    { id: 'mikro-klima', name: 'Mikro-Klima', scopes: ['kimlik', 'bakiye'] }
   ]
 };
 const H = 3600e3, D = 24 * H, te = new TextEncoder();

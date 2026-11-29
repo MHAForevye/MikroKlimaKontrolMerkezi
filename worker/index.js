@@ -212,6 +212,17 @@ async function streakStep(env, id, t, days0, hint) {
   return bonus ? CFG.streakBonus : 0;
 }
 
+async function climateWalletUsesBank(env, id) {
+  try {
+    return !!(await env.DB.prepare('SELECT 1 AS linked FROM mikroklima_id_wallets WHERE site_id=?').bind(String(id)).first());
+  } catch (e) {
+    // Eski kurulumlarda ID eşleme tablosu henüz açılmamış olabilir.
+    if (/no such table/i.test(String(e && e.message || e))) return false;
+    throw e;
+  }
+}
+const bankWalletOnly = () => fail('Bu Mikro-Klima hesabı FOREVYE ID ortak CRS cüzdanına taşındı. Kristal işlemleri artık ID oturumuyla Banka üzerinden yapılır.', 410, { code: 'bank_is_source' });
+
 async function claimDaily(env, id, hint) {
   const t = today();
   const u0 = await env.DB.prepare('SELECT days FROM users WHERE id=?').bind(id).first();
@@ -224,9 +235,10 @@ async function claimDaily(env, id, hint) {
   return { rewarded: CFG.daily, streakBonus };
 }
 
-async function sync(req, env, u, b) { return json(await state(env, u.id, await claimDaily(env, u.id, b && b.hint))); }
+async function sync(req, env, u, b) { if (await climateWalletUsesBank(env, u.id)) return bankWalletOnly(); return json(await state(env, u.id, await claimDaily(env, u.id, b && b.hint))); }
 
 async function buy(req, env, u, b) {
+  if (await climateWalletUsesBank(env, u.id)) return bankWalletOnly();
   await rlBump(env, 'buy', u.id);
   if ((await rlCount(env, 'buy', u.id)) > CFG.buyPer10m) return tooMany();
   const pk = CFG.packs[toInt(b.pack, 0, CFG.packs.length - 1)];
@@ -251,6 +263,7 @@ async function buy(req, env, u, b) {
 }
 
 async function redeem(req, env, u, b) {
+  if (await climateWalletUsesBank(env, u.id)) return bankWalletOnly();
   await rlBump(env, 'redeem', u.id);
   if ((await rlCount(env, 'redeem', u.id)) > CFG.redeemPer10m) return tooMany();
   const c = normCode(b.code);
@@ -571,6 +584,7 @@ async function adminGift(env, b) {
 }
 async function adminAdd(env, b) {
   const to = String(b.to || '').replace(/\D/g, ''), n = toInt(b.n, 1, 100000);
+  if (await climateWalletUsesBank(env, to)) return bankWalletOnly();
   if (!/^\d{8}$/.test(to)) return fail('8 haneli bir Site ID yaz.');
   if (n === null) return fail('1 ile 100000 arasında bir sayı yaz.');
   const r = await env.DB.prepare('UPDATE users SET bal=bal+?, gift=gift+? WHERE id=?').bind(n, n, to).run();
@@ -800,7 +814,7 @@ async function route(req, env) {
   if (b === null) return fail('İstek çok büyük.', 413);
   if (open) return mantarRedeem(req, env, b, path.endsWith('/verify'), open);
 
-  if (path.startsWith('/api/npass/')) return NEX.handle(path, req, env, b);
+  if (path.startsWith('/api/npass/') || path.startsWith('/api/mikro-klima/id/')) return NEX.handle(path, req, env, b);
   if (path.startsWith('/api/timer-reward/')) {
     // Tek kimlik kaynağı FOREVYE ID'dir. Ödül hesabı doğrudan Nexus Banka'nın
     // id_links -> crystal_holdings tablolarına bağlanır; yedek anahtar/np_links kullanılmaz.
@@ -850,7 +864,7 @@ async function route(req, env) {
 }
 
 /* ===== Modüller (Nexus Pass, Nexus hediye kartı, FOREVYE ID) ===== */
-const CTX = { today, appAuth: (...a) => IDENT.appAuth(...a), json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, cardOk, ensureCards, state, claimDaily, subscriptionApi };
+const CTX = { today, streakNext, appAuth: (...a) => IDENT.appAuth(...a), isAdmin, adminGift, adminVerify, adminDone, json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, cardOk, ensureCards, state, claimDaily, subscriptionApi };
 const NEX = makeNexus(CTX), IDENT = makeIdentity(CTX), TIMER_REWARDS = makeTimerRewards(CTX);
 /* FOREVYE ID'ye erişebilen adresler: koda gömülü iki GitHub hesabı (worker/origins.js, HER ZAMAN) + ID_ORIGIN/MARKET_ORIGIN/ZP_ORIGIN (virgülle, ek adresler).
    Panel değişkenleri boş/yanlış olsa bile FOREVYE ID çalışır. Çerez yok, kimlik Authorization başlığında. */

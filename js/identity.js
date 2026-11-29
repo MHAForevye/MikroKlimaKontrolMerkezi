@@ -78,6 +78,18 @@
   document.getElementById('btnIdLogout') && document.getElementById('btnIdLogout').addEventListener('click', function () {
     var b = this; b.disabled = true; logout().catch(function (e) { show(e.message, true); }).finally(function () { b.disabled = false; });
   });
-  window.MKID = { init: init, login: login, logout: logout, accessToken: function () { return accessToken; }, profile: function () { return profile; }, isAuthenticated: function () { return !!accessToken; } };
-  init();
+  window.MKID = {
+    init: init,
+    ready: null,
+    login: login,
+    logout: logout,
+    refresh: refresh,
+    accessToken: function () { return accessToken; },
+    profile: function () { return profile; },
+    isAuthenticated: function () { return !!accessToken; }
+  };
+  // Mikro-Klima cüzdanı, ilk Banka isteğinden önce ID refresh/exchange işleminin
+  // bitmesini bekler. Uzun açık sekmelerde 401 alırsa aynı refresh fonksiyonu
+  // kontrollü biçimde bir kez daha kullanılabilir.
+  window.MKID.ready = init();
 })();

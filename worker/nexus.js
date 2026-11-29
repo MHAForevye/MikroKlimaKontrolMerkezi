@@ -174,6 +174,378 @@ export function makeNexus(c) {
     return { ok: true, data: moved.data };
   }
 
+  // Mikro-Klima cüzdanı Pass'in np_links tablosundan ayrı tutulur:
+  // aynı FOREVYE ID kullanıcısının iki eski uygulama hesabı varsa birbirine karışmaz.
+  const climateSchemaReady = new WeakSet();
+  async function ensureClimateIdSchema(env) {
+    if (climateSchemaReady.has(env.DB)) return;
+    await env.DB.batch([
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS mikroklima_id_wallets (
+        id_user_id TEXT PRIMARY KEY, site_id TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+      )`),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS mikroklima_bank_migrations (
+        id_user_id TEXT PRIMARY KEY, site_id TEXT NOT NULL, ref TEXT NOT NULL UNIQUE,
+        crystals INTEGER NOT NULL CHECK(crystals >= 0), qty INTEGER NOT NULL CHECK(qty >= 0),
+        status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      )`),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS mikroklima_bank_orders (
+        id_user_id TEXT NOT NULL, idem TEXT NOT NULL, site_id TEXT NOT NULL, ref TEXT NOT NULL UNIQUE,
+        payload TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY(id_user_id, idem)
+      )`),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS mikroklima_admin_credits (
+        id_user_id TEXT NOT NULL, idem TEXT NOT NULL, site_id TEXT NOT NULL, ref TEXT NOT NULL UNIQUE,
+        crystals INTEGER NOT NULL CHECK(crystals > 0), status TEXT NOT NULL, created_at INTEGER NOT NULL,
+        PRIMARY KEY(id_user_id, idem)
+      )`),
+      env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_mikroklima_id_wallet_site ON mikroklima_id_wallets(site_id)')
+    ]);
+    climateSchemaReady.add(env.DB);
+  }
+
+  async function climateWalletForId(env, a, b = {}) {
+    await ensureClimateIdSchema(env);
+    let link = await env.DB.prepare('SELECT site_id FROM mikroklima_id_wallets WHERE id_user_id=?').bind(a.uid).first();
+    if (!link) {
+      let legacy = null;
+      if (b.hesap) {
+        const m = /^(\d{8})\.([A-Za-z0-9_-]{20,64})$/.exec(String(b.hesap).trim());
+        if (!m) return fail('Eski Mikro-Klima hesabı biçimi geçersiz.', 400);
+        legacy = await auth(new Request('https://x/', { headers: { Authorization: 'Bearer ' + m[1] + '.' + m[2] } }), env);
+        if (!legacy) return fail('Eski Mikro-Klima hesabı doğrulanamadı; bakiye güvenliği için bağlantı kurulmadı.', 401);
+      }
+      if (legacy) {
+        try {
+          await env.DB.prepare('INSERT INTO mikroklima_id_wallets(id_user_id,site_id,created_at) VALUES(?,?,?)')
+            .bind(a.uid, legacy.id, nowSec()).run();
+          link = { site_id: legacy.id };
+        } catch (_) {
+          link = await env.DB.prepare('SELECT site_id FROM mikroklima_id_wallets WHERE id_user_id=?').bind(a.uid).first();
+          if (!link || link.site_id !== legacy.id) return fail('Bu eski Mikro-Klima hesabı başka bir FOREVYE ID hesabına bağlı.', 409);
+        }
+      } else {
+        // İlk ID girişi: eski hesap anahtarı yoksa sunucuda gizli anahtarlı, tarayıcıya açılmayan gölge kayıt.
+        for (let i = 0; i < 8 && !link; i++) {
+          const id = String(10000000 + rndInt(90000000));
+          const secret = rndStr(40, 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-');
+          try {
+            await env.DB.batch([
+              env.DB.prepare('INSERT INTO users(id,token_hash,created) VALUES(?,?,?)').bind(id, await sha256hex(secret), nowSec()),
+              env.DB.prepare('INSERT INTO mikroklima_id_wallets(id_user_id,site_id,created_at) VALUES(?,?,?)').bind(a.uid, id, nowSec())
+            ]);
+            link = { site_id: id };
+          } catch (_) {
+            link = await env.DB.prepare('SELECT site_id FROM mikroklima_id_wallets WHERE id_user_id=?').bind(a.uid).first();
+          }
+        }
+      }
+    }
+    if (!link) return fail('FOREVYE ID için Mikro-Klima hesabı açılamadı. Tekrar dene.', 500);
+    const u = await env.DB.prepare('SELECT * FROM users WHERE id=?').bind(link.site_id).first();
+    return u || fail('FOREVYE ID hesabına bağlı Mikro-Klima kaydı bulunamadı.', 409);
+  }
+
+  // Eski Klima bakiyesi, Banka'da tek sabit referansla bir kez yatırılır. Ağ hatasında yerel bakiye
+  // beklemede tutulur; kullanıcı bakiyesini kaybetmez ve tekrar denemede Banka çift kredi vermez.
+  async function migrateClimateBalance(env, a, u, identity) {
+    await ensureClimateIdSchema(env);
+    let migration = await env.DB.prepare('SELECT * FROM mikroklima_bank_migrations WHERE id_user_id=?').bind(a.uid).first();
+    if (!migration) {
+      const current = await env.DB.prepare('SELECT bal FROM users WHERE id=?').bind(u.id).first();
+      const crystals = Math.max(0, Math.floor(Number(current && current.bal || 0)));
+      const ref = 'mkx_' + a.uid.slice(4) + '_climate_' + u.id;
+      const qty = crystals * 10000, t = nowSec();
+      if (crystals > 0) {
+        await env.DB.batch([
+          env.DB.prepare(`UPDATE users SET bal=bal-?,spent=spent+? WHERE id=? AND bal>=?
+            AND NOT EXISTS(SELECT 1 FROM mikroklima_bank_migrations WHERE id_user_id=?)`)
+            .bind(crystals, crystals, u.id, crystals, a.uid),
+          env.DB.prepare(`INSERT OR IGNORE INTO mikroklima_bank_migrations(id_user_id,site_id,ref,crystals,qty,status,created_at,updated_at)
+            SELECT ?,?,?,?,?, 'pending',?,? WHERE changes()=1`)
+            .bind(a.uid, u.id, ref, crystals, qty, t, t),
+          env.DB.prepare(`INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'bank_legacy_migration', ?, ?, ?
+            WHERE EXISTS(SELECT 1 FROM mikroklima_bank_migrations WHERE id_user_id=? AND ref=?)
+              AND NOT EXISTS(SELECT 1 FROM log WHERE uid=? AND kind='bank_legacy_migration' AND ref=?)`)
+            .bind(u.id, -crystals, ref, stamp(), a.uid, ref, u.id, ref)
+        ]);
+      } else {
+        await env.DB.prepare(`INSERT OR IGNORE INTO mikroklima_bank_migrations
+          (id_user_id,site_id,ref,crystals,qty,status,created_at,updated_at) VALUES(?,?,?,?,?,'completed',?,?)`)
+          .bind(a.uid, u.id, ref, 0, 0, t, t).run();
+      }
+      migration = await env.DB.prepare('SELECT * FROM mikroklima_bank_migrations WHERE id_user_id=?').bind(a.uid).first();
+    }
+    if (!migration || migration.status === 'completed') return { ok: true };
+    const moved = await bankService(env, identity, '/api/ext/crystal/deposit', {
+      source: 'mikroklima_wallet', ref: migration.ref, qty: Number(migration.qty)
+    });
+    if (!moved.ok) return { ok: false, status: moved.status || 503, error: moved.error || 'Eski Mikro-Klima bakiyesi Banka\'ya taşınamadı.', code: moved.code || 'bank_migration_pending' };
+    await env.DB.prepare("UPDATE mikroklima_bank_migrations SET status='completed',updated_at=? WHERE id_user_id=? AND status='pending'")
+      .bind(nowSec(), a.uid).run();
+    return { ok: true, data: moved.data };
+  }
+
+  async function climateDailyReward(env, a, identity, u, hint) {
+    const day = typeof c.today === 'function' ? c.today() : new Date().toISOString().slice(0, 10);
+    const before = await env.DB.prepare('SELECT days,last FROM users WHERE id=?').bind(u.id).first();
+    let rewarded = 0, streakBonus = 0;
+
+    // İlk ID bağlantısı gün içinde yapıldıysa eski Klima cüzdanına zaten yazılmış
+    // günlük ödülü ikinci kez verme. Banka isteği başarılı olup Klima istatistiği
+    // yazılamadıysa last hâlâ eski kalır; aynı sabit ref ile güvenle tekrar denenir.
+    if (!before || String(before.last || '') !== day) {
+      const daily = await bankService(env, identity, '/api/ext/crystal/reward', {
+        source: 'mikroklima_daily', day, ref: 'mkd_' + a.uid.slice(4) + '_' + day.replace(/-/g, ''), qty: Number(CFG.daily) * 10000
+      });
+      if (!daily.ok) return { ok: false, status: daily.status || 503, error: daily.error || 'Günlük kristal Banka\'ya yazılamadı.', code: daily.code || 'bank_reward_pending' };
+
+      const changed = await env.DB.prepare(`UPDATE users SET earned=earned+?,days=days+1,last=?,first=CASE WHEN first='' THEN ? ELSE first END
+        WHERE id=? AND last<?`).bind(CFG.daily, day, day, u.id, day).run();
+      if (changed.meta.changes) {
+        rewarded = CFG.daily;
+        await addLog(env, u.id, 'daily_bank', CFG.daily, day);
+        streakBonus = await climateStreakStep(env, a, identity, u.id, day, Number(before && before.days || 0), hint);
+      }
+    }
+
+    if (!rewarded) {
+      const row = await env.DB.prepare('SELECT n,best,shield,paid,last FROM streak WHERE uid=?').bind(u.id).first();
+      if (row) {
+        const settled = await settleClimateStreak(env, a, identity, u.id, row);
+        if (settled.credited) streakBonus = CFG.streakBonus;
+      }
+    }
+    return { ok: true, rewarded, streakBonus };
+  }
+
+  const climateDayNum = value => { const p = String(value).split('-').map(Number); return Date.UTC(p[0], p[1] - 1, p[2]) / 864e5; };
+  async function settleClimateStreak(env, a, identity, siteId, row) {
+    if (!row || Number(row.n) < Number(CFG.streakEvery) || Number(row.n) % Number(CFG.streakEvery) !== 0 || Number(row.n) <= Number(row.paid)) return { ok: true, row };
+    const milestone = Number(row.n), day = String(row.last || (typeof c.today === 'function' ? c.today() : new Date().toISOString().slice(0, 10)));
+    const paid = await bankService(env, identity, '/api/ext/crystal/reward', {
+      source: 'mikroklima_streak', day, ref: 'mks_' + a.uid.slice(4) + '_' + milestone, qty: Number(CFG.streakBonus) * 10000
+    });
+    if (!paid.ok) return { ok: false, row };
+    const marked = await env.DB.prepare('UPDATE streak SET paid=? WHERE uid=? AND n=? AND last=? AND paid<?')
+      .bind(milestone, siteId, milestone, day, milestone).run();
+    if (marked.meta.changes) {
+      await env.DB.prepare('UPDATE users SET earned=earned+? WHERE id=?').bind(CFG.streakBonus, siteId).run();
+      await addLog(env, siteId, 'streak_bank', CFG.streakBonus, String(milestone));
+    }
+    return { ok: true, row: { ...row, paid: milestone }, credited: !!marked.meta.changes };
+  }
+
+  async function climateStreakStep(env, a, identity, siteId, day, days0, hint) {
+    const row = await env.DB.prepare('SELECT n,best,shield,paid,last FROM streak WHERE uid=?').bind(siteId).first();
+    let old = row, newlySettled = 0;
+    if (old) {
+      const settled = await settleClimateStreak(env, a, identity, siteId, old);
+      if (settled.ok) { old = settled.row; if (settled.credited) newlySettled = CFG.streakBonus; }
+      else return newlySettled; // Banka geçiciyse seri ilerlemesi kaybolmasın; sonraki senkronizasyonda tekrar denenecek.
+    }
+    let st, bonus = false, event = '';
+    if (!old && hint && typeof hint === 'object' && /^\d{4}-\d{2}-\d{2}$/.test(String(hint.last)) && Math.abs(climateDayNum(String(hint.last)) - climateDayNum(day)) <= 1) {
+      // Önceki cihazdaki seri devralınır; geçmiş günler için geriye dönük ödül verilmez.
+      const cap = Math.max(1, days0 + 1), n = Math.max(1, Math.min(cap, Math.floor(+hint.n) || 1));
+      st = { n, best: Math.max(n, Math.min(cap, Math.floor(+hint.best) || 0)), shield: 0, paid: Math.floor(n / CFG.streakEvery) * CFG.streakEvery, last: day };
+    } else {
+      const next = typeof c.streakNext === 'function'
+        ? c.streakNext(old, day, CFG.streakEvery)
+        : { st: { n: old ? old.n + 1 : 1, best: old ? Math.max(old.best, old.n + 1) : 1, shield: 0, paid: old ? old.paid : 0, last: day }, ev: 'up', bonus: false };
+      st = next.st; bonus = !!next.bonus; event = next.ev;
+      if (event === 'same') return newlySettled;
+    }
+    const previousPaid = old ? Number(old.paid || 0) : Number(st.paid || 0);
+    if (bonus) st.paid = previousPaid; // önce milestone kaydı; Banka yatırınca settleClimateStreak paid alanını ilerletir.
+    await env.DB.prepare(`INSERT INTO streak(uid,n,best,shield,paid,last) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(uid) DO UPDATE SET n=excluded.n,best=excluded.best,shield=excluded.shield,paid=excluded.paid,last=excluded.last`)
+      .bind(siteId, st.n, st.best, st.shield, st.paid, st.last).run();
+    if (bonus) {
+      const settled = await settleClimateStreak(env, a, identity, siteId, st);
+      if (settled.credited) return newlySettled + CFG.streakBonus;
+    }
+    return newlySettled;
+  }
+
+  async function climateIdContext(env, a, b) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('Mikro-Klima ortak kristal bakiyesi için doğrulanmış FOREVYE ID gerekli.', 403, { code: 'id_email_unverified' });
+    const u = await climateWalletForId(env, a, b);
+    if (u instanceof Response) return u;
+    const moved = await migrateClimateBalance(env, a, u, identity);
+    if (!moved.ok) return fail(moved.error, moved.status || 503, { code: moved.code || 'bank_migration_pending', pending: true });
+    return { identity, u };
+  }
+
+  async function climateIdSync(env, a, b) {
+    const ctx = await climateIdContext(env, a, b);
+    if (ctx instanceof Response) return ctx;
+    const reward = await climateDailyReward(env, a, ctx.identity, ctx.u, b && b.hint);
+    if (!reward.ok) return fail(reward.error, reward.status || 503, { code: reward.code || 'bank_reward_pending' });
+    const bank = await bankService(env, ctx.identity, '/api/ext/crystal/account');
+    if (!bank.ok) return fail(bank.error, bank.status, { code: bank.code || 'bank_unavailable' });
+    const result = await state(env, ctx.u.id, reward);
+    result.s.bal = Number(bank.data.crystals || 0);
+    result.identity = { userId: a.uid, linked: true, crystalSource: 'nexus_bank' };
+    result.bank = { linked: true, crystals: result.s.bal, qty: Number(bank.data.qty || 0), account: 'FOREVYE ID' };
+    return json(result);
+  }
+
+  async function climateIdBuy(env, a, b) {
+    const ctx = await climateIdContext(env, a, b);
+    if (ctx instanceof Response) return ctx;
+    const { identity, u } = ctx;
+    await rlBump(env, 'mkbuy', a.uid);
+    if ((await rlCount(env, 'mkbuy', a.uid)) > CFG.buyPer10m) return tooMany();
+    const index = toInt(b.pack, 0, CFG.packs.length - 1), pk = index === null ? null : CFG.packs[index];
+    if (!pk) return fail('Geçersiz paket.');
+    const cam = String(b.cam || '').trim().slice(0, 60);
+    if (cam.length < 3) return fail("Önce Astrophoto Cam ID'ni yaz.");
+    const idem = String(b.idem || '');
+    if (!/^[A-Za-z0-9_-]{12,80}$/.test(idem)) return fail('İşlem anahtarı geçersiz.');
+    await ensureClimateIdSchema(env);
+    let old = await env.DB.prepare('SELECT * FROM mikroklima_bank_orders WHERE id_user_id=? AND idem=?').bind(a.uid, idem).first();
+    if (old) {
+      let previous; try { previous = JSON.parse(old.payload); } catch (_) { previous = null; }
+      if (!previous || previous.packIndex !== index || previous.cam !== cam || Number(previous.cost) !== Number(pk.cost)) return fail('Bu işlem anahtarı farklı bir satın alımda kullanılmış.', 409);
+      if (old.status === 'completed') {
+        const bank = await bankService(env, identity, '/api/ext/crystal/account');
+        if (!bank.ok) return fail(bank.error, bank.status, { code: bank.code || 'bank_unavailable' });
+        const result = await state(env, u.id, {}); result.s.bal = Number(bank.data.crystals || 0);
+        return json(Object.assign(result, { replayed: true, paymentSource: 'nexus_bank', req: previous }));
+      }
+    } else {
+      const t = nowSec(), no = rndStr(6, AB), text = stamp();
+      const payload = { no, packIndex: index, pack: pk.short, cost: pk.cost, cam, t: text };
+      const ref = 'mkp_' + a.uid.slice(4) + '_' + idem;
+      await env.DB.prepare(`INSERT OR IGNORE INTO mikroklima_bank_orders(id_user_id,idem,site_id,ref,payload,status,created_at)
+        VALUES(?,?,?,?,?,'pending',?)`).bind(a.uid, idem, u.id, ref, JSON.stringify(payload), t).run();
+      old = await env.DB.prepare('SELECT * FROM mikroklima_bank_orders WHERE id_user_id=? AND idem=?').bind(a.uid, idem).first();
+    }
+    let payload; try { payload = JSON.parse(old.payload); } catch (_) { return fail('Satın alma kaydı okunamadı.', 500); }
+    const charge = await bankService(env, identity, '/api/ext/crystal/spend', {
+      source: 'mikroklima_pack', ref: old.ref, qty: Number(pk.cost) * 10000
+    });
+    if (!charge.ok) return fail(charge.error, charge.status, { code: charge.code || 'bank_payment_failed' });
+    const t = nowSec();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO reqs(no,uid,pack,cost,cam,t,created)
+        SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM mikroklima_bank_orders WHERE id_user_id=? AND idem=? AND status='pending')`)
+        .bind(payload.no, u.id, pk.short, pk.cost, cam, payload.t, t, a.uid, idem),
+      env.DB.prepare(`UPDATE users SET spent=spent+?,cam=?,pending=? WHERE id=?
+        AND EXISTS(SELECT 1 FROM mikroklima_bank_orders WHERE id_user_id=? AND idem=? AND status='pending')`)
+        .bind(pk.cost, cam, payload.no, u.id, a.uid, idem),
+      env.DB.prepare(`UPDATE mikroklima_bank_orders SET status='completed'
+        WHERE id_user_id=? AND idem=? AND status='pending'
+          AND EXISTS(SELECT 1 FROM reqs WHERE no=? AND uid=?)`)
+        .bind(a.uid, idem, payload.no, u.id),
+      env.DB.prepare(`INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'buy_bank', 0, ?, ?
+        WHERE EXISTS(SELECT 1 FROM mikroklima_bank_orders WHERE id_user_id=? AND idem=? AND status='completed')
+          AND NOT EXISTS(SELECT 1 FROM log WHERE uid=? AND kind='buy_bank' AND ref=?)`)
+        .bind(u.id, payload.no, stamp(), a.uid, idem, u.id, payload.no)
+    ]);
+    const saved = await env.DB.prepare('SELECT status,payload FROM mikroklima_bank_orders WHERE id_user_id=? AND idem=?').bind(a.uid, idem).first();
+    if (!saved || saved.status !== 'completed') return fail('Banka ödemesi işlendi ancak Klima talep kaydı beklemede. Aynı işlem anahtarıyla tekrar dene.', 503, { code: 'pack_order_pending' });
+    const bank = await bankService(env, identity, '/api/ext/crystal/account');
+    if (!bank.ok) return fail(bank.error, bank.status, { code: bank.code || 'bank_unavailable' });
+    const result = await state(env, u.id, { req: payload });
+    result.s.bal = Number(bank.data.crystals || charge.data.crystals || 0);
+    result.paymentSource = 'nexus_bank';
+    result.order = payload;
+    return json(result, 201);
+  }
+
+  async function climateIdRedeem(env, a, b) {
+    const ctx = await climateIdContext(env, a, b);
+    if (ctx instanceof Response) return ctx;
+    const { identity, u } = ctx;
+    await rlBump(env, 'mkredeem', a.uid);
+    if ((await rlCount(env, 'mkredeem', a.uid)) > CFG.redeemPer10m) return tooMany();
+    const code = String(b.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!/^[A-Z2-9]{13}$/.test(code)) return fail('Kod XXXX-XXXX-XXXXX biçiminde (13 harf/rakam).');
+    const row = await env.DB.prepare('SELECT code,to_id,n,used_at FROM codes WHERE code=?').bind(code).first();
+    if (!row || row.to_id !== u.id) return fail("Kod geçersiz ya da bu Klima hesabına ait değil.");
+    if (row.used_at) return fail('Bu kod daha önce kullanılmış.');
+    const ref = 'mkx_' + a.uid.slice(4) + '_gift_' + code;
+    const moved = await bankService(env, identity, '/api/ext/crystal/deposit', {
+      source: 'mikroklima_gift', ref, qty: Number(row.n) * 10000
+    });
+    if (!moved.ok) return fail(moved.error, moved.status, { code: moved.code || 'bank_deposit_pending' });
+    const used = await env.DB.prepare('UPDATE codes SET used_at=? WHERE code=? AND to_id=? AND used_at IS NULL')
+      .bind(nowSec(), code, u.id).run();
+    if (used.meta.changes) {
+      await env.DB.prepare('UPDATE users SET gift=gift+? WHERE id=?').bind(Number(row.n), u.id).run();
+      await addLog(env, u.id, 'redeem_bank', Number(row.n), code);
+    }
+    const bank = await bankService(env, identity, '/api/ext/crystal/account');
+    const result = await state(env, u.id, { added: used.meta.changes ? Number(row.n) : 0 });
+    result.s.bal = Number(bank.ok ? bank.data.crystals : moved.data.crystals || 0);
+    result.paymentSource = 'nexus_bank';
+    return json(result);
+  }
+
+  async function climateIdMailDone(env, a, b) {
+    const ctx = await climateIdContext(env, a, b);
+    if (ctx instanceof Response) return ctx;
+    const bank = await bankService(env, ctx.identity, '/api/ext/crystal/account');
+    if (!bank.ok) return fail(bank.error, bank.status || 503, { code: bank.code || 'bank_unavailable' });
+    await env.DB.prepare("UPDATE users SET pending='' WHERE id=?").bind(ctx.u.id).run();
+    const result = await state(env, ctx.u.id, {});
+    result.s.bal = Number(bank.data.crystals || 0);
+    result.paymentSource = 'nexus_bank';
+    return json(result);
+  }
+
+  async function climateIdAdminAdd(req, env, a, b) {
+    if (typeof c.isAdmin !== 'function' || !(await c.isAdmin(req, env))) return fail('Yönetici anahtarı yanlış.', 403);
+    const to = String(b.to || '').replace(/\D/g, ''), n = toInt(b.n, 1, 100000), idem = String(b.idem || '');
+    if (!/^\d{8}$/.test(to)) return fail('8 haneli bir Mikro-Klima Site ID yaz.');
+    if (n === null) return fail('1 ile 100000 arasında bir sayı yaz.');
+    if (!/^[A-Za-z0-9_-]{12,80}$/.test(idem)) return fail('İşlem anahtarı geçersiz.');
+    await ensureClimateIdSchema(env);
+    const link = await env.DB.prepare('SELECT id_user_id FROM mikroklima_id_wallets WHERE site_id=?').bind(to).first();
+    if (!link) return fail('Bu Klima hesabı henüz FOREVYE ID ve Banka bakiyesine bağlanmamış.', 409);
+    const identity = await idIdentity(env, link.id_user_id, true);
+    if (!identity) return fail('Hedef FOREVYE ID e-posta doğrulaması gerekli.', 403);
+    let credit = await env.DB.prepare('SELECT * FROM mikroklima_admin_credits WHERE id_user_id=? AND idem=?').bind(identity.id, idem).first();
+    if (credit && (credit.site_id !== to || Number(credit.crystals) !== n)) return fail('Bu işlem anahtarı farklı bir kredi için kullanılmış.', 409);
+    if (!credit) {
+      const ref = 'mkx_' + identity.id.slice(4) + '_admin_' + idem;
+      await env.DB.prepare(`INSERT OR IGNORE INTO mikroklima_admin_credits(id_user_id,idem,site_id,ref,crystals,status,created_at)
+        VALUES(?,?,?,?,?,'pending',?)`).bind(identity.id, idem, to, ref, n, nowSec()).run();
+      credit = await env.DB.prepare('SELECT * FROM mikroklima_admin_credits WHERE id_user_id=? AND idem=?').bind(identity.id, idem).first();
+    }
+    if (credit.status !== 'completed') {
+      const moved = await bankService(env, identity, '/api/ext/crystal/deposit', {
+        source: 'mikroklima_admin', ref: credit.ref, qty: n * 10000
+      });
+      if (!moved.ok) return fail(moved.error, moved.status, { code: moved.code || 'bank_credit_pending' });
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE users SET gift=gift+? WHERE id=? AND EXISTS(SELECT 1 FROM mikroklima_admin_credits WHERE id_user_id=? AND idem=? AND status='pending')`)
+          .bind(n, to, identity.id, idem),
+        env.DB.prepare(`UPDATE mikroklima_admin_credits SET status='completed'
+          WHERE id_user_id=? AND idem=? AND status='pending' AND EXISTS(SELECT 1 FROM users WHERE id=? )`)
+          .bind(identity.id, idem, to),
+        env.DB.prepare(`INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'admin_add_bank', ?, ?, ?
+          WHERE EXISTS(SELECT 1 FROM mikroklima_admin_credits WHERE id_user_id=? AND idem=? AND status='completed')
+            AND NOT EXISTS(SELECT 1 FROM log WHERE uid=? AND kind='admin_add_bank' AND ref=?)`)
+          .bind(to, n, idem, stamp(), identity.id, idem, to, idem)
+      ]);
+    }
+    const bank = await bankService(env, identity, '/api/ext/crystal/account');
+    if (!bank.ok) return fail(bank.error, bank.status || 503, { code: bank.code || 'bank_unavailable' });
+    return json({ ok: 1, to, n, bal: Number(bank.data.crystals || 0), paymentSource: 'nexus_bank' });
+  }
+
+  async function climateIdAdmin(req, env, a, b, kind) {
+    if (kind === 'add') return climateIdAdminAdd(req, env, a, b);
+    if (typeof c.isAdmin !== 'function' || !(await c.isAdmin(req, env))) return fail('Yönetici anahtarı yanlış.', 403);
+    if (kind === 'gift') return typeof c.adminGift === 'function' ? c.adminGift(env, b) : fail('Hediye kodu yönetimi kullanılamıyor.', 503);
+    if (kind === 'verify') return typeof c.adminVerify === 'function' ? c.adminVerify(env, b) : fail('Talep doğrulama kullanılamıyor.', 503);
+    if (kind === 'done') return typeof c.adminDone === 'function' ? c.adminDone(env, b) : fail('Talep güncelleme kullanılamıyor.', 503);
+    return fail('Bulunamadı.', 404);
+  }
+
   // Nexus Pass satın alımları Nexus Bank'ın merkezi kristal bakiyesinden yapılır.
   // Kimlik bilgisi yalnızca doğrulanmış FOREVYE ID oturumundan alınır; istemci user_id seçemez.
   async function idPassService(env, identity, path, extra = {}) {
@@ -544,6 +916,19 @@ export function makeNexus(c) {
   async function handle(path, req, env, b) {
     if (path === '/api/npass/products') return products();
     if (path === '/api/npass/product') return product(b);
+    if (path.startsWith('/api/mikro-klima/id/')) {
+      const a = await c.appAuth(env, req, 'mikro-klima');
+      if (!a) return fail('FOREVYE ID oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });
+      if (path === '/api/mikro-klima/id/sync') return climateIdSync(env, a, b);
+      if (path === '/api/mikro-klima/id/buy') return climateIdBuy(env, a, b);
+      if (path === '/api/mikro-klima/id/redeem') return climateIdRedeem(env, a, b);
+      if (path === '/api/mikro-klima/id/mail-done') return climateIdMailDone(env, a, b);
+      if (path === '/api/mikro-klima/id/admin/gift') return climateIdAdmin(req, env, a, b, 'gift');
+      if (path === '/api/mikro-klima/id/admin/add') return climateIdAdmin(req, env, a, b, 'add');
+      if (path === '/api/mikro-klima/id/admin/verify') return climateIdAdmin(req, env, a, b, 'verify');
+      if (path === '/api/mikro-klima/id/admin/done') return climateIdAdmin(req, env, a, b, 'done');
+      return fail('Bulunamadı.', 404);
+    }
     if (path.startsWith('/api/npass/id/')) {
       const a = await c.appAuth(env, req, 'nexus-pass');
       if (!a) return fail('FOREVYE ID oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });

@@ -330,3 +330,118 @@ test('Nexus Pass ID köprüsü: Klima Worker imzalı olarak banka API uçlarına
     assert.equal(seen[1].body.email, id.email, 'istek gövdesindeki sahte e-posta kimliği ezemez');
   } finally { globalThis.fetch = originalFetch; }
 });
+
+/* ===== FOREVYE ID -> Mikro-Klima ortak CRS cüzdanı ===== */
+async function climateAppSession(env, call, email = 'climate-id@example.com') {
+  await call('/identity/register', { email, password: 'ClimateIdParola123' });
+  await call('/identity/email/verify', { email, code: lastCode(env) });
+  const login = await call('/identity/login', { email, password: 'ClimateIdParola123' });
+  assert.ok(login.j.accessToken, 'FOREVYE ID oturumu açıldı');
+  const H = { Authorization: 'Bearer ' + login.j.accessToken };
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const redirect = 'https://mikroklimakontrolmerkezi.forevye.workers.dev/';
+  const auth = await call('/identity/authorize', {
+    app: 'mikro-klima', redirect, state: 'climate-state-123456', challenge
+  }, H);
+  assert.equal(auth.s, 200, JSON.stringify(auth.j));
+  const code = new URL(auth.j.redirect).searchParams.get('code');
+  const exchange = await call('/identity/token/exchange', {
+    code, verifier, app: 'mikro-klima', redirect, tokens: true
+  });
+  assert.equal(exchange.s, 200, JSON.stringify(exchange.j));
+  const profile = await call('/identity/profile', {}, H, 'GET');
+  return { uid: profile.j.userId, H: { Authorization: 'Bearer ' + exchange.j.accessToken }, email };
+}
+
+test('Mikro-Klima ID CRS: eski bakiye tek sefer Banka’ya taşınır, günlük tekrar ödemez, paket Banka’dan düşer', { skip }, async () => {
+  const { env, call } = await setup();
+  const old = await call('/api/init');
+  assert.equal(old.s, 200);
+  await call('/api/admin/add', { to: old.j.id, n: 470 }, { 'X-MK-Admin': 'x'.repeat(24) });
+  const legacy = await call('/api/sync', {}, { Authorization: 'Bearer ' + old.j.id + '.' + old.j.token });
+  assert.equal(legacy.s, 200);
+  const oldBalance = legacy.j.s.bal;
+
+  const id = await climateAppSession(env, call);
+  env.NEXUS_BANK_API_URL = 'https://bank.test';
+  env.NEXUS_SECRET = 'shared-climate-bank-secret-for-tests';
+  const nativeFetch = globalThis.fetch;
+  const holdings = new Map(), deposits = new Map(), rewards = new Map(), spends = new Map();
+  let depositCalls = 0, rewardCalls = 0, spendCalls = 0;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    const raw = String(init.body || '{}'), ts = init.headers['x-nx-timestamp'];
+    assert.equal(url.origin, 'https://bank.test');
+    assert.equal(init.headers['x-nx-signature'], createHmac('sha256', env.NEXUS_SECRET).update(ts + '.' + raw).digest('hex'), 'Banka çağrısı HMAC ile imzalı');
+    const body = JSON.parse(raw), uid = body.id_user_id;
+    assert.equal(body.email_verified, true);
+    let row;
+    if (url.pathname === '/api/ext/crystal/deposit') {
+      depositCalls++;
+      assert.ok(!deposits.has(body.ref) || deposits.get(body.ref).qty === body.qty, 'aynı ref farklı miktarla kullanılamaz');
+      if (!deposits.has(body.ref)) deposits.set(body.ref, { uid, qty: body.qty, source: body.source });
+      holdings.set(uid, (holdings.get(uid) || 0) + (deposits.get(body.ref).qty && !deposits.get(body.ref).applied ? deposits.get(body.ref).qty : 0));
+      deposits.get(body.ref).applied = true;
+      const qty = holdings.get(uid) || 0;
+      return new Response(JSON.stringify({ ok: true, credited: depositCalls === 1, replayed: depositCalls > 1, balanceQty: qty, crystals: qty / 10000 }), { status: 200 });
+    }
+    if (url.pathname === '/api/ext/crystal/reward') {
+      rewardCalls++;
+      const key = uid + ':' + body.source + ':' + body.day;
+      if (!rewards.has(key)) { rewards.set(key, body.qty); holdings.set(uid, (holdings.get(uid) || 0) + body.qty); }
+      const qty = holdings.get(uid) || 0;
+      return new Response(JSON.stringify({ ok: true, credited: rewardCalls === 1, replayed: rewardCalls > 1, balanceQty: qty, crystals: qty / 10000 }), { status: 200 });
+    }
+    if (url.pathname === '/api/ext/crystal/spend') {
+      spendCalls++;
+      const prior = spends.get(body.ref);
+      if (!prior) {
+        const current = holdings.get(uid) || 0;
+        if (current < body.qty) return new Response(JSON.stringify({ ok: false, error: { code: 'insufficient_crystals', message: 'yetersiz' } }), { status: 400 });
+        spends.set(body.ref, { uid, qty: body.qty });
+        holdings.set(uid, current - body.qty);
+      } else assert.equal(prior.qty, body.qty);
+      const qty = holdings.get(uid) || 0;
+      return new Response(JSON.stringify({ ok: true, charged: !prior, replayed: !!prior, balanceQty: qty, crystals: qty / 10000 }), { status: 200 });
+    }
+    if (url.pathname === '/api/ext/crystal/account') {
+      const qty = holdings.get(uid) || 0;
+      return new Response(JSON.stringify({ ok: true, linked: true, qty, crystals: qty / 10000 }), { status: 200 });
+    }
+    throw new Error('Beklenmeyen Banka ucu: ' + url.pathname);
+  };
+
+  try {
+    const migrated = await call('/api/mikro-klima/id/sync', { hesap: old.j.id + '.' + old.j.token }, id.H);
+    assert.equal(migrated.s, 200, JSON.stringify(migrated.j));
+    assert.equal(migrated.j.s.bal, oldBalance);
+    assert.equal(migrated.j.bank.crystals, oldBalance);
+    assert.equal(depositCalls, oldBalance ? 1 : 0, 'eski bakiye Banka’ya bir defa gönderildi');
+    assert.equal(rewardCalls, 0, 'eski oturumun bugünkü günlük ödülü ikinci kez verilmedi');
+    const link = env.db.prepare('SELECT id_user_id,site_id FROM mikroklima_id_wallets WHERE id_user_id=?').get(id.uid);
+    assert.equal(link.site_id, old.j.id, 'eski Klima Site ID hesabı FOREVYE ID’ye bağlandı');
+    assert.equal(env.db.prepare('SELECT bal FROM users WHERE id=?').get(old.j.id).bal, 0, 'aktarılmış yerel bakiye sıfırlandı');
+
+    const repeat = await call('/api/mikro-klima/id/sync', {}, id.H);
+    assert.equal(repeat.s, 200);
+    assert.equal(repeat.j.s.bal, oldBalance);
+    assert.equal(depositCalls, oldBalance ? 1 : 0, 'tekrar sync ikinci yatırma üretmedi');
+    assert.equal(rewardCalls, 0, 'aynı gün ikinci günlük ödül yok');
+
+    const purchase = await call('/api/mikro-klima/id/buy', { pack: 0, cam: 'CAM-001', idem: 'climate-pack-idem-123456' }, id.H);
+    assert.equal(purchase.s, 201, JSON.stringify(purchase.j));
+    assert.equal(purchase.j.s.bal, oldBalance - 500);
+    const purchaseAgain = await call('/api/mikro-klima/id/buy', { pack: 0, cam: 'CAM-001', idem: 'climate-pack-idem-123456' }, id.H);
+    assert.equal(purchaseAgain.s, 200, JSON.stringify(purchaseAgain.j));
+    assert.equal(purchaseAgain.j.s.bal, oldBalance - 500);
+    assert.equal(spendCalls, 1, 'aynı satın alma anahtarı ikinci kez tahsil edilmedi');
+    assert.equal(spends.size, 1);
+
+    assert.equal((await call('/api/sync', {}, { Authorization: 'Bearer ' + old.j.id + '.' + old.j.token })).s, 410, 'eski günlük bakiye ucu kapalı');
+    assert.equal((await call('/api/buy', { pack: 0, cam: 'CAM-001' }, { Authorization: 'Bearer ' + old.j.id + '.' + old.j.token })).s, 410, 'eski yerel satın alma ucu kapalı');
+    assert.equal((await call('/api/redeem', { code: 'A234567890BCD' }, { Authorization: 'Bearer ' + old.j.id + '.' + old.j.token })).s, 410, 'eski yerel hediye yükleme ucu kapalı');
+    assert.equal((await call('/api/admin/add', { to: old.j.id, n: 100 }, { 'X-MK-Admin': 'x'.repeat(24) })).s, 410, 'eski yerel yönetici bakiye yükleme ucu kapalı');
+    assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM np_links').get().n, 0, 'Klima hesabı Pass bağlantı tablosuna dokunmadı');
+  } finally { globalThis.fetch = nativeFetch; }
+});

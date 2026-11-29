@@ -1,21 +1,21 @@
-/* Kristal ödül sistemi: günlük giriş + Mağaza (Astrophoto Cam aktivasyon talebi) + hediye kodu.
-   Bakiye, günlük ödül, satın alma ve hediye kodları artık Cloudflare Worker + D1 üzerinde tutulur (worker/index.js).
-   Bu dosya sadece sunucuya ister ve sonucu gösterir; tarayıcıdaki sayıyı değiştirmek hiçbir şeyi değiştirmez.
-   Fiyatlar ve günlük ödül sunucuda (worker/index.js içindeki CFG). Buradaki değerler sunucu cevap verene kadar gösterilir. */
+/* Mikro-Klima CRS cüzdanı: FOREVYE ID kimliği + Nexus Bank ortak kristal defteri.
+   Eski Klima bakiyesi ilk ID eşleşmesinde sunucudan Banka'ya taşınır; günlük ödül, hediye ve satın alma
+   işlemleri bundan sonra Banka'da işlenir. Tarayıcıdaki bakiye yalnızca önbellektir. */
 (function () {
   'use strict';
 
   var CFG = {
     mail: ['mustafahakansunum', 'gmail.com'],    // app.js'teki gibi parçalı yazılır (botlar toplamasın)
     app: 'Astrophoto Cam',
-    key: 'mk_kristal2',                           // artık sadece ID + gizli anahtar + son bilinen durum
+    key: 'mk_kristal2',                           // yalnızca ilk bağlantıda eski hesabı Banka'ya taşımak için okunur
     oldKey: 'mk_kristal',
     owner: 'llbha0uxr6'                           // gizli kelimenin özeti: sadece yönetici bölümünü AÇAR, yetki vermez (yetki sunucuda ADMIN_TOKEN)
   };
   var SCFG = { daily: 30, packs: [{ name: '3 Günlük Paket', short: '3 günlük', cost: 500 }, { name: '7 Günlük Paket (Haftalık)', short: '7 günlük', cost: 1000 }] };
 
   var $ = function (id) { return document.getElementById(id); };
-  var S = blank(), creds = null, todayS = '', offline = false, busy = false, lastSync = 0, reinit = false, madeList = [], lastNo = '';
+  var S = blank(), creds = null, todayS = '', offline = false, busy = false, lastSync = 0, madeList = [], lastNo = '';
+  var CACHE_KEY = 'mk_crs_bank_cache_v1';
 
   function blank() { return { id: '--------', bal: 0, earned: 0, gift: 0, spent: 0, days: 0, first: '', last: '', cam: '', pending: '', reqs: [], codes: [] }; }
   function norm(s) {
@@ -24,54 +24,81 @@
     return b;
   }
 
-  /* ===== Yerel kayıt: sadece kimlik + son bilinen durum (çevrimdışı gösterim için) ===== */
+  /* ===== Yerel kayıt: bakiye sadece önbellek; eski Site ID anahtarı ilk ID bağlantısında taşınır ===== */
   function loadLocal() {
     try {
-      var o = JSON.parse(localStorage.getItem(CFG.key));
+      var cache = JSON.parse(localStorage.getItem(CACHE_KEY) || 'null');
+      if (cache && cache.s) { S = norm(cache.s); if (cache.cfg) SCFG = cache.cfg; }
+    } catch (e) {}
+    try {
+      var o = JSON.parse(localStorage.getItem(CFG.key) || 'null');
       if (o && /^\d{8}$/.test(String(o.id)) && /^[A-Za-z0-9_-]{20,64}$/.test(String(o.token))) {
         creds = { id: String(o.id), token: String(o.token) };
-        if (o.cache && o.cache.s) { S = norm(o.cache.s); if (o.cache.cfg) SCFG = o.cache.cfg; }
+        if (!S || S.id === '--------') { if (o.cache && o.cache.s) S = norm(o.cache.s); if (o.cache && o.cache.cfg) SCFG = o.cache.cfg; }
       }
     } catch (e) {}
   }
   function saveLocal(cfg) {
-    if (!creds) return;
-    try { localStorage.setItem(CFG.key, JSON.stringify({ id: creds.id, token: creds.token, cache: { s: S, cfg: cfg || SCFG } })); } catch (e) {}
+    try { localStorage.setItem(CACHE_KEY, JSON.stringify({ s: S, cfg: cfg || SCFG, savedAt: Date.now() })); } catch (e) {}
   }
 
-  /* ===== Sunucu ===== */
+  /* ===== Sunucu: bütün Klima para işlemleri ID jetonuyla Banka köprüsüne gider ===== */
   function api(path, body, admin) {
-    var h = { 'Content-Type': 'application/json' };
-    if (creds) h.Authorization = 'Bearer ' + creds.id + '.' + creds.token;
-    if (admin) h['X-MK-Admin'] = admin;
-    return fetch('/api' + path, { method: 'POST', headers: h, body: JSON.stringify(body || {}), cache: 'no-store' }).then(function (r) {
-      return r.json().catch(function () { return {}; }).then(function (d) {
-        if (!r.ok) { var e = new Error(d.err || 'Sunucu hatası'); e.status = r.status; e.data = d; throw e; }
-        return d;
-      });
-    }, function () { var e = new Error('Sunucuya ulaşılamadı. İnterneti kontrol et.'); e.net = true; throw e; });
+    var token = window.MKID && window.MKID.accessToken ? window.MKID.accessToken() : '';
+    if (!token) { var noId = new Error('Önce Ayarlar bölümünden FOREVYE ID ile giriş yap.'); noId.status = 401; return Promise.reject(noId); }
+    var payload = Object.assign({}, body || {});
+    if (creds && path === '/sync') payload.hesap = creds.id + '.' + creds.token;
+    if (path === '/sync' && S.streak) payload.hint = S.streak;
+
+    function send(access, retried) {
+      var h = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + access };
+      if (admin) h['X-MK-Admin'] = admin;
+      return fetch('/api/mikro-klima/id' + path, { method: 'POST', headers: h, body: JSON.stringify(payload), cache: 'no-store' }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (d) {
+          if (r.status === 401 && !retried && window.MKID && typeof window.MKID.refresh === 'function') {
+            return window.MKID.refresh().then(function () {
+              var fresh = window.MKID.accessToken();
+              if (!fresh) throw new Error('FOREVYE ID oturumu yenilenemedi. Yeniden giriş yap.');
+              return send(fresh, true);
+            });
+          }
+          if (!r.ok) { var e = new Error(d.err || d.message || (d.error && d.error.message) || 'Sunucu hatası'); e.status = r.status; e.data = d; throw e; }
+          return d;
+        });
+      }, function () { var e = new Error('Sunucuya ulaşılamadı. İnterneti kontrol et.'); e.net = true; throw e; });
+    }
+    return send(token, false);
   }
+
   function apply(d) {
-    if (d.id && d.token) creds = { id: d.id, token: d.token };
     if (d.s) S = norm(d.s);
     if (d.cfg) SCFG = d.cfg;
     if (d.today) todayS = d.today;
-    offline = false; saveLocal(d.cfg);
+    offline = false;
+    if (creds) {
+      // Eski sır yerel depodan kaldırılır. Sunucuda ID ↔ eski Klima hesabı bağı kalıcıdır.
+      creds = null;
+      try { localStorage.removeItem(CFG.key); localStorage.removeItem(CFG.key + '_old'); } catch (e) {}
+    }
+    saveLocal(d.cfg);
   }
   function sync() {
     if (busy) return Promise.resolve();
     busy = true; lastSync = Date.now();
-    return api(creds ? '/sync' : '/init').then(function (d) { apply(d); render(); }, function (e) {
-      if (e.status === 401 && creds && !reinit) {      // kimlik sunucuda yok: eskisini yedekle, yeni hesap aç
-        reinit = true;
-        try { localStorage.setItem(CFG.key + '_old', localStorage.getItem(CFG.key) || ''); } catch (x) {}
-        creds = null; S = blank(); busy = false;
-        setTimeout(function () { toast('Hesabın sunucuda bulunamadı, yeni hesap açılıyor. Eskisini Mağaza sayfasından geri yükleyebilirsin.'); }, 400);
-        return sync();
+    var ready = window.MKID && window.MKID.ready ? window.MKID.ready : Promise.resolve(false);
+    return Promise.resolve(ready).then(function () {
+      if (!window.MKID || !window.MKID.isAuthenticated()) {
+        offline = false; render();
+        if ($('idAccountStatus')) $('idAccountStatus').textContent = 'CRS ortak cüzdanı için FOREVYE ID ile giriş yapmalısın.';
+        return null;
       }
-      if (e.net || !e.status) offline = true;
-      else if (e.status === 429) toast(e.message);
-      render();
+      return api('/sync', {}).then(function (d) { apply(d); render(); }, function (e) {
+        if (e.net || !e.status) offline = true;
+        if (e.status === 429) toast(e.message);
+        if (e.status === 409 && e.data && e.data.code === 'bank_account_not_found') toast('Önce Nexus Banka’ya FOREVYE ID ile bir kez giriş yapıp hesap kurulumunu tamamla. Sonra Klima’ya dön.');
+        else if (e.status && e.status !== 401) toast(e.message);
+        render();
+      });
     }).then(function () { busy = false; }, function () { busy = false; });
   }
 
@@ -85,15 +112,14 @@
   }
   function restoreOld() {
     var o = oldCreds(); if (!o) return;
-    if (!confirm('Şu anki hesabın (ID ' + S.id + ') yerine önceki hesabın (ID ' + o.id + ') yüklensin mi? Şu anki hesabın anahtarı silinir; yeni hesapta kristal biriktirdiysen kaybolur.')) return;
+    if (!confirm('Eski Klima cüzdanı FOREVYE ID hesabına bağlanıp Banka bakiyesine taşınacak. Devam edilsin mi?')) return;
     var cur = creds; creds = o;
-    api('/sync').then(function (d) {
+    api('/sync', {}).then(function (d) {
       try { localStorage.removeItem(CFG.key + '_old'); } catch (x) {}
-      apply(d); render(); toast('Önceki hesap yüklendi. Bakiye: ' + S.bal);
-    }, function (e) {
-      creds = cur; toast(e.status === 401 ? 'Önceki hesap sunucuda da bulunamadı.' : e.message);
-    });
+      apply(d); render(); toast('Eski Klima bakiyesi Nexus Banka ortak cüzdanına bağlandı. Bakiye: ' + S.bal);
+    }, function (e) { creds = cur; toast(e.message); });
   }
+
 
   /* ===== Gizli kelime (sadece yönetici bölümünü açar) ===== */
   function h53n(str) {
@@ -110,6 +136,7 @@
   function normCode(v) { return String(v).toUpperCase().replace(/[^A-Z0-9]/g, ''); }
   function fmtCode(c) { return c.slice(0, 4) + '-' + c.slice(4, 8) + '-' + c.slice(8); }
   function adminKey() { var k = $('kAdm') ? $('kAdm').value.trim() : ''; if (!k) toast('Önce yönetici anahtarını yaz.'); return k; }
+  function newIdem() { var a = new Uint32Array(4); crypto.getRandomValues(a); return 'mk' + Array.prototype.map.call(a, function (x) { return x.toString(16).padStart(8, '0'); }).join(''); }
   function amount() { var n = Math.floor(Number(String($('kGiftAmt').value).replace(/\s/g, '').replace(',', '.'))); return isFinite(n) && n >= 1 && n <= 100000 ? n : 0; }
   function giftMake() {
     var k = adminKey(); if (!k) return;
@@ -126,7 +153,7 @@
     var k = adminKey(); if (!k) return;
     var to = String($('kGiftTo').value).replace(/\D/g, '') || S.id;
     var n = amount(); if (!n) return toast('1 ile 100000 arasında bir sayı yaz.');
-    api('/admin/add', { to: to, n: n }, k).then(function (d) {
+    api('/admin/add', { to: to, n: n, idem: newIdem() }, k).then(function (d) {
       toast('+' + d.n + ' kristal eklendi (ID ' + d.to + '). Bakiye: ' + d.bal);
       if (d.to === S.id) sync();
     }, function (e) { toast(e.message); });
@@ -198,7 +225,7 @@
     if (S.bal < pk.cost) { render(); return toast('Yetersiz kristal! Günlük giriş yaparak kristal biriktirmeye devam et.'); }
     if (cam.length < 3) { $('kCamId').focus(); return toast('Önce ' + CFG.app + " ID'ni yaz."); }
     if (!confirm(pk.name + ' için ' + pk.cost + ' kristal harcanacak ve mail taslağı açılacak. Devam edilsin mi?')) return;
-    api('/buy', { pack: i, cam: S.cam }).then(function (d) {
+    api('/buy', { pack: i, cam: S.cam, idem: newIdem() }).then(function (d) {
       apply(d); render(); openMail(d.req);
     }, function (e) {
       if (e.data && e.data.s) { apply(e.data); render(); }
@@ -209,8 +236,9 @@
   /* ===== Ekran ===== */
   function render() {
     if (!$('storePage')) return;
-    if ($('kVer')) $('kVer').textContent = 'kristal.js v9 yüklü (sunucu)';
-    if ($('kOldWrap')) $('kOldWrap').hidden = !oldCreds();
+    if ($('kVer')) $('kVer').textContent = 'CRS ortak cüzdan · Nexus Banka';
+    if ($('kOldWrap')) $('kOldWrap').hidden = true;
+    var idReady = !!(window.MKID && window.MKID.isAuthenticated && window.MKID.isAuthenticated());
     $('kBal').textContent = S.bal;
     $('kId').textContent = S.id;
     if (document.activeElement !== $('kCamId')) $('kCamId').value = S.cam;
@@ -222,12 +250,13 @@
       var ok = S.bal >= pk.cost;
       var b = document.createElement('button');
       b.type = 'button'; b.className = 'setting-btn k-pack' + (ok ? '' : ' k-off');
-      b.setAttribute('aria-disabled', ok ? 'false' : 'true');
+      b.setAttribute('aria-disabled', (ok && idReady) ? 'false' : 'true');
+      b.disabled = !idReady;
       var ic = document.createElement('span'); ic.className = 'ico'; ic.dataset.ico = 'gem'; ic.style.setProperty('--s', '22px');
       var tx = document.createElement('span'); tx.className = 'k-pack-tx';
       tx.appendChild(document.createTextNode(pk.name));
       var sm = document.createElement('small');
-      sm.textContent = ok ? 'Paketi Al' : 'Yetersiz kristal · yaklaşık ' + Math.ceil((pk.cost - S.bal) / SCFG.daily) + ' gün daha';
+      sm.textContent = !idReady ? 'Önce FOREVYE ID ile giriş yap' : (ok ? 'Paketi Al' : 'Yetersiz kristal · yaklaşık ' + Math.ceil((pk.cost - S.bal) / SCFG.daily) + ' gün daha');
       tx.appendChild(sm);
       var st = document.createElement('span'); st.className = 'state'; st.textContent = pk.cost + ' kristal';
       b.appendChild(ic); b.appendChild(tx); b.appendChild(st);
@@ -306,20 +335,23 @@
     });
   }
 
-  /* Yedek / geri yükleme (app.js bunu çağırır). Yedek artık bakiye değil, hesap anahtarını taşır:
-     metni gören kişi hesabı açabilir, o yüzden yedek metnini kimseyle paylaşma. */
+  /* Yedeklerde artık cüzdan sırrı taşınmaz; FOREVYE ID hesabı tek kimliktir. Eski yedek yalnızca ilk bağlantıda aktarım anahtarı olabilir. */
   window.MKKristal = {
-    exportData: function () { return creds ? { id: creds.id, token: creds.token } : undefined; },
+    exportData: function () { return undefined; },
     importData: function (o) {
       if (!o || !/^\d{8}$/.test(String(o.id)) || !/^[A-Za-z0-9_-]{20,64}$/.test(String(o.token))) {
-        toast('Bu yedekteki kristaller geri yüklenemedi (eski sürümden kalan yedekler sunucuya taşınamaz).'); return Promise.resolve(false);
+        toast('Eski kristal yedeği geçersiz. Artık CRS bakiyesi FOREVYE ID ve Nexus Banka hesabındadır.'); return Promise.resolve(false);
       }
+      if (!window.MKID || !window.MKID.isAuthenticated()) { toast('Önce FOREVYE ID ile giriş yap; eski Klima bakiyesi o hesaba taşınacak.'); return Promise.resolve(false); }
       var old = creds; creds = { id: String(o.id), token: String(o.token) };
-      return api('/sync').then(function (d) { apply(d); render(); toast('Kristal hesabı yüklendi. Bakiye: ' + S.bal); return true; }, function (e) {
-        creds = old; toast(e.status === 401 ? 'Yedekteki hesap sunucuda bulunamadı.' : e.message); return false;
+      return api('/sync', {}).then(function (d) { apply(d); render(); toast('Eski Klima hesabı ortak CRS cüzdanına bağlandı. Bakiye: ' + S.bal); return true; }, function (e) {
+        creds = old; toast(e.message); return false;
       });
-    }
+    },
+    cfg: function () { return SCFG; },
+    streak: function () { return S.streak || null; }
   };
+
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init); else init();
 })();
