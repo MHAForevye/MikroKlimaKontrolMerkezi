@@ -32,6 +32,15 @@ export function makeNexus(c) {
         UNIQUE(uid, idem)
       )`),
       env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_crystal_bank_transfers_uid ON crystal_bank_transfers(uid, created_at DESC)'),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS crystal_bank_migrations (
+        uid TEXT PRIMARY KEY, site_id TEXT NOT NULL, ref TEXT NOT NULL UNIQUE,
+        crystals INTEGER NOT NULL CHECK(crystals > 0), qty INTEGER NOT NULL CHECK(qty > 0),
+        status TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      )`),
+      env.DB.prepare(`CREATE TABLE IF NOT EXISTS npass_bank_orders (
+        uid TEXT NOT NULL, idem TEXT NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL UNIQUE,
+        payload TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(uid, idem)
+      )`),
       env.DB.prepare(`CREATE TABLE IF NOT EXISTS npass_share_codes (
         uid TEXT NOT NULL, product_id TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL UNIQUE,
         expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(uid, product_id)
@@ -110,6 +119,61 @@ export function makeNexus(c) {
     return { ok: true, data };
   }
 
+  // Eski Mikro-Klima kristal cüzdanında kalmış bakiye ilk ID eşleşmesinde tek sefer
+  // Banka'ya taşınır. Aynı ref tekrar kullanıldığı için ağ tekrarı çift kredi oluşturmaz.
+  async function migrateLegacyCrystalBalance(env, a, u, identity) {
+    await ensureIdWalletSchema(env);
+    let migration = await env.DB.prepare('SELECT * FROM crystal_bank_migrations WHERE uid=?').bind(a.uid).first();
+    // Banka geçici olarak hesabı bulamadıysa yerel tutar iade edilir. Sonraki senkronizasyonda
+    // aynı sabit Banka referansıyla tekrar denenebilmesi için iade kaydını temizle.
+    if (migration && migration.status === 'refunded') {
+      await env.DB.prepare("DELETE FROM crystal_bank_migrations WHERE uid=? AND status='refunded'").bind(a.uid).run();
+      migration = null;
+    }
+    if (!migration) {
+      const current = await env.DB.prepare('SELECT bal FROM users WHERE id=?').bind(u.id).first();
+      const crystals = Math.max(0, Math.floor(Number(current && current.bal || 0)));
+      if (crystals > 0) {
+        const ref = 'mkx_' + a.uid.slice(4) + '_legacy';
+        const t = nowSec(), qty = crystals * 10000;
+        await env.DB.batch([
+          env.DB.prepare(`UPDATE users SET bal=bal-?,spent=spent+? WHERE id=? AND bal>=?
+            AND NOT EXISTS(SELECT 1 FROM crystal_bank_migrations WHERE uid=?)`)
+            .bind(crystals, crystals, u.id, crystals, a.uid),
+          env.DB.prepare(`INSERT OR IGNORE INTO crystal_bank_migrations(uid,site_id,ref,crystals,qty,status,created_at,updated_at)
+            SELECT ?,?,?,?,?, 'pending',?,? WHERE changes()=1`)
+            .bind(a.uid, u.id, ref, crystals, qty, t, t),
+          env.DB.prepare(`INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'bank_legacy_migration', ?, ?, ?
+            WHERE EXISTS(SELECT 1 FROM crystal_bank_migrations WHERE uid=? AND ref=?)
+              AND NOT EXISTS(SELECT 1 FROM log WHERE uid=? AND kind='bank_legacy_migration' AND ref=?)`)
+            .bind(u.id, -crystals, ref, stamp(), a.uid, ref, u.id, ref)
+        ]);
+        migration = await env.DB.prepare('SELECT * FROM crystal_bank_migrations WHERE uid=?').bind(a.uid).first();
+      }
+    }
+    if (!migration || migration.status === 'completed') return { ok: true };
+    const moved = await bankService(env, identity, '/api/ext/crystal/deposit', {
+      source: 'mikroklima_wallet', ref: migration.ref, qty: Number(migration.qty)
+    });
+    if (!moved.ok) {
+      if (moved.status >= 400 && moved.status < 500 && moved.status !== 408 && moved.status !== 429) {
+        const t = nowSec();
+        await env.DB.batch([
+          env.DB.prepare("UPDATE crystal_bank_migrations SET status='refunded',updated_at=? WHERE uid=? AND status='pending'")
+            .bind(t, a.uid),
+          env.DB.prepare('UPDATE users SET bal=bal+?,spent=MAX(0,spent-?) WHERE id=? AND changes()=1')
+            .bind(Number(migration.crystals), Number(migration.crystals), u.id),
+          env.DB.prepare("INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'bank_legacy_migration_refund', ?, ?, ? WHERE changes()=1")
+            .bind(u.id, Number(migration.crystals), migration.ref, stamp())
+        ]);
+      }
+      return { ok: false, status: moved.status || 503, error: moved.error || 'Eski kristal bakiyesi Banka\'ya taşınamadı.' };
+    }
+    await env.DB.prepare("UPDATE crystal_bank_migrations SET status='completed',updated_at=? WHERE uid=? AND status='pending'")
+      .bind(nowSec(), a.uid).run();
+    return { ok: true, data: moved.data };
+  }
+
   // Nexus Pass satın alımları Nexus Bank'ın merkezi kristal bakiyesinden yapılır.
   // Kimlik bilgisi yalnızca doğrulanmış FOREVYE ID oturumundan alınır; istemci user_id seçemez.
   async function idPassService(env, identity, path, extra = {}) {
@@ -148,10 +212,20 @@ export function makeNexus(c) {
   }
 
   async function idSync(env, a, b) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('Nexus Pass için doğrulanmış FOREVYE ID gerekli.', 403, { code: 'id_email_unverified' });
     const u = await walletForId(env, a, b);
     if (u instanceof Response) return u;
-    const extra = await claimDaily(env, u.id, b && b.hint);
-    return json(Object.assign(await state(env, u.id, extra), { identity: { userId: a.uid, linked: true } }));
+    // Eski cüzdanda kalan kristal, bir defa Banka'ya taşınır; sonrasında Pass yalnızca Banka bakiyesini okur.
+    const moved = await migrateLegacyCrystalBalance(env, a, u, identity);
+    if (!moved.ok) return fail(moved.error, moved.status || 503, { code: 'bank_migration_pending' });
+    const bank = await bankService(env, identity, '/api/ext/crystal/account');
+    if (!bank.ok) return fail(bank.error, bank.status, { code: bank.code || 'bank_unavailable' });
+    const result = await state(env, u.id, {});
+    result.s.bal = Number(bank.data.crystals || 0);
+    result.identity = { userId: a.uid, linked: true, crystalSource: 'nexus_bank' };
+    result.bank = { linked: true, crystals: result.s.bal, qty: Number(bank.data.qty || 0) };
+    return json(result);
   }
 
   async function idCrystalState(env, a, b) {
@@ -271,14 +345,88 @@ export function makeNexus(c) {
   }
 
   async function idSubscriptionApi(req, env, a, b, path) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('Nexus Pass için doğrulanmış FOREVYE ID gerekli.', 403, { code: 'id_email_unverified' });
     const u = await walletForId(env, a, b);
     if (u instanceof Response) return u;
-    // Bu ilk çağrı tablo şemasını hazırlar; sonra eski satın alımları ID üyeliğine taşır.
-    const prepared = await subscriptionApi(req, env, u, '/api/subscriptions/state', {});
+    const moved = await migrateLegacyCrystalBalance(env, a, u, identity);
+    if (!moved.ok) return fail(moved.error, moved.status || 503, { code: 'bank_migration_pending' });
+    const bank = await bankService(env, identity, '/api/ext/crystal/account');
+    if (!bank.ok) return fail(bank.error, bank.status, { code: bank.code || 'bank_unavailable' });
+    const bankBalance = Number(bank.data.crystals || 0);
+    const prepared = await subscriptionApi(req, env, u, '/api/subscriptions/state', {}, { balance: bankBalance, bankOnly: true });
     if (!prepared.ok) return prepared;
     await ensureIdWalletSchema(env);
     await migrateLegacyPasses(env, u);
-    return path === '/api/subscriptions/state' ? subscriptionApi(req, env, u, path, b) : subscriptionApi(req, env, u, path, b);
+    // Eski ID aboneliklerinin yerel wallet.bal üzerinden otomatik tahsilat yapmasını kapat.
+    await env.DB.prepare("UPDATE subscriptions SET auto_renew=0,updated_at=? WHERE uid=? AND auto_renew<>0")
+      .bind(nowSec(), u.id).run();
+    if (path === '/api/subscriptions/auto-renew' && b && b.enabled === true) {
+      return fail('Otomatik yenileme kapalı. Aboneliği Banka kristal bakiyenle elle uzatabilirsin.', 409, { code: 'bank_manual_renewal' });
+    }
+    const opts = { balance: bankBalance, bankOnly: true };
+    if (path === '/api/subscriptions/purchase') {
+      opts.chargeBank = async ({ cost, idem }) => {
+        const ref = 'nps_' + a.uid.slice(4) + '_sub_' + idem;
+        return bankService(env, identity, '/api/ext/crystal/spend', {
+          source: 'nexus_pass_subscription', ref, qty: cost * 10000
+        });
+      };
+    }
+    return subscriptionApi(req, env, u, path, b, opts);
+  }
+
+  async function idPackPurchase(env, a, b) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('Astrophoto Cam satın alımı için doğrulanmış FOREVYE ID gerekli.', 403, { code: 'id_email_unverified' });
+    const u = await walletForId(env, a, b);
+    if (u instanceof Response) return u;
+    const moved = await migrateLegacyCrystalBalance(env, a, u, identity);
+    if (!moved.ok) return fail(moved.error, moved.status || 503, { code: 'bank_migration_pending' });
+    await rlBump(env, 'buy', u.id);
+    if ((await rlCount(env, 'buy', u.id)) > CFG.buyPer10m) return tooMany();
+    const packIndex = toInt(b.pack, 0, CFG.packs.length - 1);
+    const pk = packIndex === null ? null : CFG.packs[packIndex];
+    if (!pk) return fail('Geçersiz paket.');
+    const cam = String(b.cam || '').trim().slice(0, 60);
+    if (cam.length < 3) return fail("Önce Astrophoto Cam ID'ni yaz.");
+    const idem = String(b.idem || '');
+    if (!/^[A-Za-z0-9_-]{12,80}$/.test(idem)) return fail('İşlem anahtarı geçersiz.');
+    const old = await env.DB.prepare('SELECT kind,payload FROM npass_bank_orders WHERE uid=? AND idem=?').bind(a.uid, idem).first();
+    if (old) {
+      if (old.kind !== 'pack') return fail('İşlem anahtarı başka bir satın alımda kullanılmış.', 409);
+      const bank = await bankService(env, identity, '/api/ext/crystal/account');
+      if (!bank.ok) return fail(bank.error, bank.status, { code: bank.code || 'bank_unavailable' });
+      const result = await state(env, u.id, {});
+      result.s.bal = Number(bank.data.crystals || 0);
+      const previous = JSON.parse(old.payload);
+      if (previous.pack !== pk.short || Number(previous.cost) !== Number(pk.cost) || previous.cam !== cam) return fail('Bu işlem anahtarı farklı Astrophoto Cam bilgileriyle kullanılmış.', 409);
+      return json(Object.assign(result, { replayed: true, paymentSource: 'nexus_bank', req: previous }));
+    }
+    const ref = 'nps_' + a.uid.slice(4) + '_pack_' + idem;
+    const charged = await bankService(env, identity, '/api/ext/crystal/spend', {
+      source: 'nexus_pass_pack', ref, qty: Number(pk.cost) * 10000
+    });
+    if (!charged.ok) return fail(charged.error, charged.status, { code: charged.code || 'bank_payment_failed' });
+    const no = rndStr(6, AB), t = stamp(), created = nowSec();
+    const payload = JSON.stringify({ no, pack: pk.short, cost: pk.cost, cam, t });
+    await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO npass_bank_orders(uid,idem,kind,ref,payload,created_at)
+        VALUES(?,?,'pack',?,?,?)`).bind(a.uid, idem, ref, payload, created),
+      env.DB.prepare(`INSERT INTO reqs(no,uid,pack,cost,cam,t,created)
+        SELECT ?,?,?,?,?,?,? WHERE changes()=1`).bind(no, u.id, pk.short, pk.cost, cam, t, created),
+      env.DB.prepare(`UPDATE users SET cam=?,pending=? WHERE id=? AND EXISTS(SELECT 1 FROM reqs WHERE no=? AND uid=?)`)
+        .bind(cam, no, u.id, no, u.id),
+      env.DB.prepare(`INSERT INTO log(uid,kind,delta,ref,t) SELECT ?, 'buy_bank', 0, ?, ?
+        WHERE EXISTS(SELECT 1 FROM reqs WHERE no=? AND uid=?)`).bind(u.id, no, t, no, u.id)
+    ]);
+    const saved = await env.DB.prepare('SELECT kind,payload FROM npass_bank_orders WHERE uid=? AND idem=?').bind(a.uid, idem).first();
+    if (!saved || saved.kind !== 'pack') return fail('Ödeme Banka defterine işlendi ancak talep kaydı tamamlanamadı; aynı işlem anahtarıyla tekrar dene.', 503, { code: 'pack_order_pending' });
+    const savedOrder = JSON.parse(saved.payload);
+    if (savedOrder.pack !== pk.short || Number(savedOrder.cost) !== Number(pk.cost) || savedOrder.cam !== cam) return fail('Bu işlem anahtarı farklı Astrophoto Cam bilgileriyle kullanılmış.', 409);
+    const result = await state(env, u.id, {});
+    result.s.bal = Number(charged.data.crystals || 0);
+    return json(Object.assign(result, { paymentSource: 'nexus_bank', order: savedOrder, req: savedOrder }), 201);
   }
 
   async function idShareCode(env, req, a, b) {
@@ -401,7 +549,8 @@ export function makeNexus(c) {
       if (!a) return fail('FOREVYE ID oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });
       if (path === '/api/npass/id/sync') return idSync(env, a, b);
       if (path === '/api/npass/id/crystal/state') return idCrystalState(env, a, b);
-      if (path === '/api/npass/id/crystal/transfer') return idCrystalTransfer(env, a, b);
+      if (path === '/api/npass/id/crystal/transfer') return fail('Kristaller artık doğrudan Nexus Bank bakiyesinden kullanılır; aktarım gerekmez.', 410, { code: 'bank_is_source' });
+      if (path === '/api/npass/id/pack/purchase') return idPackPurchase(env, a, b);
       if (path === '/api/npass/id/subscriptions/catalog') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/catalog');
       if (path === '/api/npass/id/subscriptions/state') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/state');
       if (path === '/api/npass/id/subscriptions/purchase') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/purchase');

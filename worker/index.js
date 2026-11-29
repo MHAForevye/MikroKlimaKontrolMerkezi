@@ -658,10 +658,11 @@ async function subscriptionState(env, uid) {
  return rows.map(r=>({...r,active:r.status==='active'&&r.expires_at>now,
   remainingSec:Math.max(0,r.expires_at-now),autoRenew:!!r.auto_renew}));
 }
-async function subscriptionApi(req,env,u,path,b) {
+async function subscriptionApi(req,env,u,path,b,opts={}) {
  await ensureSubscriptions(env);
+ const balance = Number.isFinite(Number(opts.balance)) ? Number(opts.balance) : Number(u.bal || 0);
  if(path==='/api/subscriptions/catalog') return json({products:subscriptionCatalog()});
- if(path==='/api/subscriptions/state') return json({balance:u.bal,subscriptions:await subscriptionState(env,u.id)});
+ if(path==='/api/subscriptions/state') return json({balance,subscriptions:await subscriptionState(env,u.id)});
  if(path==='/api/subscriptions/purchase') {
   await rlBump(env,'subbuy',u.id);
   if((await rlCount(env,'subbuy',u.id))>CFG.buyPer10m) return tooMany();
@@ -670,39 +671,65 @@ async function subscriptionApi(req,env,u,path,b) {
   const p=subscriptionCatalog().find(x=>x.id===pid);
   if(!p) return fail('Ürün satışta değil.',404);
   const prior=await env.DB.prepare('SELECT * FROM subscription_orders WHERE uid=? AND idem=?').bind(u.id,idem).first();
-  if(prior) return json({ok:true,replayed:true,balance:(await state(env,u.id)).s.bal,subscriptions:await subscriptionState(env,u.id)});
+  if(prior) return json({ok:true,replayed:true,balance,subscriptions:await subscriptionState(env,u.id)});
   const cost=p.price*periods;
   if(!Number.isSafeInteger(cost)||cost<=0||cost>100000000) return fail('Tutar geçersiz.');
   const id='SUB'+rndStr(18,AB), now=nowSec();
-  // changes() koşulu, bakiye yetersizse sipariş ve üyelik kaydı üretmez.
+  let bankPayment=null;
+  if(typeof opts.chargeBank==='function') {
+   bankPayment=await opts.chargeBank({cost,product:p,periods,idem});
+   if(!bankPayment || !bankPayment.ok) {
+    const status=bankPayment && bankPayment.status>=400 && bankPayment.status<=599 ? bankPayment.status : 503;
+    return fail(bankPayment && bankPayment.error || 'Nexus Bank kristal ödemesi tamamlanamadı.',status,{code:bankPayment && bankPayment.code || 'bank_payment_failed'});
+   }
+  }
+  // Banka ödemesinde yerel users.bal hesabına dokunulmaz. Banka harcaması sabit ref ile idempotenttir;
+  // DB yazımı yarıda kalırsa aynı idem ile tekrar çağrı Banka'da ikinci kez düşüm yapmaz.
+  const statements = typeof opts.chargeBank==='function' ? [
+   env.DB.prepare(`INSERT INTO subscription_orders(id,uid,product_id,periods,cost,idem,created_at) VALUES(?,?,?,?,?,?,?)`)
+    .bind(id,u.id,p.id,periods,cost,idem,now),
+   env.DB.prepare(`INSERT INTO subscriptions(id,uid,product_id,app,tier,name,unit_cost,duration_sec,starts_at,expires_at,auto_renew,status,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,0,'active',?)
+    ON CONFLICT(uid,product_id) DO UPDATE SET
+     starts_at=CASE WHEN subscriptions.expires_at>? THEN subscriptions.starts_at ELSE ? END,
+     expires_at=MAX(subscriptions.expires_at,?)+excluded.duration_sec*?,
+     status='active',unit_cost=excluded.unit_cost,auto_renew=0,updated_at=excluded.updated_at`)
+    .bind(id,u.id,p.id,p.app,p.tier,p.name,p.price,p.durationSec,now,now+p.durationSec*periods,now,now,now,now,periods),
+   env.DB.prepare('INSERT INTO log(uid,kind,delta,ref,t) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM subscription_orders WHERE id=?)')
+    .bind(u.id,'subscription_bank',0,id,stamp(),id)
+  ] : [
+   env.DB.prepare('UPDATE users SET bal=bal-?,spent=spent+? WHERE id=? AND bal>=?').bind(cost,cost,u.id,cost),
+   env.DB.prepare(`INSERT INTO subscription_orders(id,uid,product_id,periods,cost,idem,created_at)
+    SELECT ?,?,?,?,?,?,? WHERE changes()=1`).bind(id,u.id,p.id,periods,cost,idem,now),
+   env.DB.prepare(`INSERT INTO subscriptions(id,uid,product_id,app,tier,name,unit_cost,duration_sec,starts_at,expires_at,auto_renew,status,updated_at)
+    SELECT ?,?,?,?,?,?,?,?,?,?,0,'active',? WHERE EXISTS(SELECT 1 FROM subscription_orders WHERE id=?)
+    ON CONFLICT(uid,product_id) DO UPDATE SET
+     starts_at=CASE WHEN subscriptions.expires_at>? THEN subscriptions.starts_at ELSE ? END,
+     expires_at=MAX(subscriptions.expires_at,?)+excluded.duration_sec*?,
+     status='active',unit_cost=excluded.unit_cost,updated_at=excluded.updated_at`)
+    .bind(id,u.id,p.id,p.app,p.tier,p.name,p.price,p.durationSec,now,now+p.durationSec*periods,now,id,now,now,now,periods),
+   env.DB.prepare('INSERT INTO log(uid,kind,delta,ref,t) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM subscription_orders WHERE id=?)')
+    .bind(u.id,'subscription',-cost,id,stamp(),id)
+  ];
   try {
-   await env.DB.batch([
-    env.DB.prepare('UPDATE users SET bal=bal-?,spent=spent+? WHERE id=? AND bal>=?').bind(cost,cost,u.id,cost),
-    env.DB.prepare(`INSERT INTO subscription_orders(id,uid,product_id,periods,cost,idem,created_at)
-      SELECT ?,?,?,?,?,?,? WHERE changes()=1`).bind(id,u.id,p.id,periods,cost,idem,now),
-    env.DB.prepare(`INSERT INTO subscriptions(id,uid,product_id,app,tier,name,unit_cost,duration_sec,starts_at,expires_at,auto_renew,status,updated_at)
-      SELECT ?,?,?,?,?,?,?,?,?,?,0,'active',? WHERE EXISTS(SELECT 1 FROM subscription_orders WHERE id=?) 
-      ON CONFLICT(uid,product_id) DO UPDATE SET
-       starts_at=CASE WHEN subscriptions.expires_at>? THEN subscriptions.starts_at ELSE ? END,
-       expires_at=MAX(subscriptions.expires_at,?)+excluded.duration_sec*?,
-       status='active',unit_cost=excluded.unit_cost,updated_at=excluded.updated_at`)
-      .bind(id,u.id,p.id,p.app,p.tier,p.name,p.price,p.durationSec,now,now+p.durationSec*periods,now, id,now,now,now,periods),
-    env.DB.prepare('INSERT INTO log(uid,kind,delta,ref,t) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM subscription_orders WHERE id=?)')
-      .bind(u.id,'subscription',-cost,id,stamp(),id)
-   ]);
+   await env.DB.batch(statements);
   } catch(e) {
    if(String(e.message||e).includes('UNIQUE')) {
     const old=await env.DB.prepare('SELECT id FROM subscription_orders WHERE uid=? AND idem=?').bind(u.id,idem).first();
-    if(old) return json({ok:true,replayed:true,balance:(await state(env,u.id)).s.bal,subscriptions:await subscriptionState(env,u.id)});
+    if(old) return json({ok:true,replayed:true,balance,subscriptions:await subscriptionState(env,u.id)});
    }
    throw e;
   }
   const fresh=await state(env,u.id);
-  if(!fresh || fresh.s.bal===u.bal) return fail('Yetersiz KRS bakiyesi.',400,fresh);
-  return json({ok:true,balance:fresh.s.bal,subscriptions:await subscriptionState(env,u.id),order:{id,product:p.name,periods,cost}},201);
+  if(typeof opts.chargeBank==='function') {
+   const bankBalance=Number(bankPayment.data && bankPayment.data.crystals);
+   fresh.s.bal=Number.isFinite(bankBalance)?bankBalance:Math.max(0,balance-cost);
+  } else if(!fresh || fresh.s.bal===u.bal) return fail('Yetersiz KRS bakiyesi.',400,fresh);
+  return json({ok:true,balance:fresh.s.bal,subscriptions:await subscriptionState(env,u.id),order:{id,product:p.name,periods,cost},paymentSource:typeof opts.chargeBank==='function'?'nexus_bank':'local'},201);
  }
  if(path==='/api/subscriptions/auto-renew') {
   const pid=String(b.product_id||''), enabled=b.enabled===true?1:0;
+  if(opts.bankOnly && enabled) return fail('Banka bakiyesinden otomatik çekim bu abonelikte açılmıyor. Süreyi Kristal mağazasından elle uzatabilirsin.',409);
   const r=await env.DB.prepare("UPDATE subscriptions SET auto_renew=?,status=CASE WHEN ?=1 AND status='payment_failed' THEN 'active' ELSE status END,updated_at=? WHERE uid=? AND product_id=? AND status IN ('active','payment_failed')")
    .bind(enabled,enabled,nowSec(),u.id,pid).run();
   if(!r.meta.changes) return fail('Aktif üyelik bulunamadı.',404);
