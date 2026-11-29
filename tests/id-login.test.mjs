@@ -236,12 +236,13 @@ test('FOREVYE araçları: ortak ID katalog kaydı ve Pages PKCE callback allowli
   assert.equal(bad.j.code, 'BAD_REDIRECT', 'izin dışı başka origin reddedilir');
 });
 
-test('Sabitlenmiş yönlendirme: panelde ID_REDIRECTS olmasa da sanal-banka ve nexus-pass çalışır', { skip }, async () => {
+test('Sabitlenmiş yönlendirme: panelde ID_REDIRECTS olmasa da sanal-banka, nexus-pass ve mikro-klima çalışır', { skip }, async () => {
   const { call, user, env } = await setup(), u = await mkUser(env, call);
   delete env.ID_REDIRECTS;   // panelde silinmiş / hiç girilmemiş gibi
   for (const app of [
     { app: 'sanal-banka', redirect: 'https://forevye-nexus.forevyenexus.workers.dev/api/auth/id/callback' },
-    { app: 'nexus-pass', redirect: 'https://mhaforevye.github.io/nexus-pass/' }
+    { app: 'nexus-pass', redirect: 'https://mhaforevye.github.io/nexus-pass/' },
+    { app: 'mikro-klima', redirect: 'https://mikroklimakontrolmerkezi.forevye.workers.dev/' }
   ]) {
     const info = await call('/identity/authorize/info', app, u.H);
     assert.equal(info.s, 200, app.app + ' sabit adresle izinli olmalı');

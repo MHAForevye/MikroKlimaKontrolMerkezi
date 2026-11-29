@@ -464,7 +464,8 @@ export function makeIdentity(c) {
      redirect adresleri yalnızca ID_REDIRECTS içinde (app=adres, virgülle) tam eşleşirse kabul edilir. */
   const PINNED_REDIRECTS = [
     ['sanal-banka', 'https://forevye-nexus.forevyenexus.workers.dev/api/auth/id/callback'],
-    ['nexus-pass', 'https://mhaforevye.github.io/nexus-pass/']
+    ['nexus-pass', 'https://mhaforevye.github.io/nexus-pass/'],
+    ['mikro-klima', 'https://mikroklimakontrolmerkezi.forevye.workers.dev/']
   ];
   // FOREVYE araçlarının GitHub Pages dönüş adresleri tam URL ile sabitlenir.
   // Bu iki origin, worker/origins.js içindeki mevcut CORS allowlist'i ile aynıdır.

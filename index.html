@@ -31,7 +31,7 @@
   <meta name="apple-mobile-web-app-title" content="Mikro-Klima">
   <script src="js/theme.js?v=3339fff1"></script>
   
-  <link rel="stylesheet" href="css/style.css?v=3650dafa"><link rel="stylesheet" href="css/sade.css?v=7d142b00">
+  <link rel="stylesheet" href="css/style.css?v=8545386a"><link rel="stylesheet" href="css/sade.css?v=7d142b00">
   <script src="lib/chart.umd.min.js"></script>
 <script data-goatcounter="https://havadurumu.goatcounter.com/count" async src="https://gc.zgo.at/count.js"></script>
 </head>
@@ -250,6 +250,15 @@
         </div>
       </div>
 
+      <div class="card wide" id="idAccountCard">
+        <h2 class="card-title">FOREVYE ID hesabı</h2>
+        <p class="hint" id="idAccountStatus" role="status">FOREVYE ID bağlantısı henüz kurulmadı.</p>
+        <div class="pref-btns">
+          <button type="button" id="btnIdLogin">FOREVYE ID ile giriş yap</button>
+          <button type="button" id="btnIdLogout" hidden>Bağlantıyı kes</button>
+        </div>
+      </div>
+
       <div class="card"><h2 class="card-title">Tercihler ve yedek</h2>
       <div class="pref-row"><label for="prefFont">Yazı boyutu</label>
         <select id="prefFont"><option value="15">Küçük</option><option value="17">Normal</option><option value="19">Büyük</option><option value="21">Çok büyük</option></select></div>
@@ -272,7 +281,7 @@
 
       <div class="card wide">
         <h2 class="card-title">Mağaza</h2>
-        <button id="btnStore" class="setting-btn nav"><span class="ico" data-ico="gem"></span>Mağazayı aç<span class="ico chev" data-ico="chevron"></span></button>
+        <button id="btnStore" class="setting-btn nav"><img class="crystal-mark-img" src="assets/crystal.svg" alt="">Mağazayı aç<span class="ico chev" data-ico="chevron"></span></button>
       </div>
 
       <div class="card wide">
@@ -347,7 +356,7 @@
     <button type="button" class="studio-back" id="storeBack"><span class="ico" data-ico="back"></span>Geri</button>
 
     <div class="studio-hero">
-      <span class="ico" data-ico="gem"></span>
+      <img class="crystal-mark-img" src="assets/crystal.svg" alt="">
       <h2 class="sh-title">Mağaza</h2>
       <p class="studio-sub">Siteyi her gün açtığında <b>30 kristal</b> kazanırsın. Kristallerle Astrophoto Cam için aktivasyon kodu alabilirsin.</p>
     </div>
@@ -355,7 +364,7 @@
     <h3 class="studio-sec">Hesabım</h3>
     <div class="card studio-card">
       <div class="k-stat">
-        <div><div class="param-label">Kristal bakiyen</div><div class="k-big"><span id="kBal">0</span><span class="ico k-gem" data-ico="gem"></span></div></div>
+        <div><div class="param-label">Kristal bakiyen</div><div class="k-big"><span id="kBal">0</span><img class="crystal-mark-img k-gem-img" src="assets/crystal.svg" alt=""></div></div>
         <div style="text-align:right"><div class="param-label">Site ID'n</div><div class="k-big k-id" id="kId">--------</div><button type="button" id="kCopyId" class="k-mini">Kopyala</button></div>
       </div>
       <div class="src-stats" id="kToday"></div>
@@ -424,6 +433,7 @@
 </div>
 
 <script src="js/icons.js?v=b7764a76"></script>
+<script src="js/identity.js?v=forevye-id-bridge-1"></script>
 <script src="js/core.js?v=f80068bd"></script>
 <script src="js/app.js?v=96dcfa3a"></script>
 <script src="js/kristal.js?v=d17e0541"></script>

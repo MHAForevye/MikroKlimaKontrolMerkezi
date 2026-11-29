@@ -295,3 +295,38 @@ test('Nexus Pass kristal aktarımı: banka yanıtı kaybolursa aynı referansla 
     assert.equal(depositCalls, 2, 'tamamlanmış transfer artık yeniden yatırılmaz');
   } finally { globalThis.fetch = nativeFetch; }
 });
+
+test('Nexus Pass ID köprüsü: Klima Worker imzalı olarak banka API uçlarına aktarır', { skip }, async () => {
+  const { env, call } = await setup();
+  env.NEXUS_BANK_API_URL = 'https://bank.example';
+  const id = await passAppSession(env, call, 'pass-bridge@example.com');
+  const originalFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url, init) => {
+    const target = new URL(url);
+    const raw = String(init.body || ''), ts = init.headers['x-nx-timestamp'];
+    assert.equal(target.origin, 'https://bank.example');
+    assert.match(ts, /^\d{10,16}$/);
+    assert.equal(init.headers['x-nx-signature'], sign(env.NEXUS_SECRET, ts, raw), 'HMAC imzası doğru');
+    const body = JSON.parse(raw);
+    assert.equal(body.id_user_id, id.uid, 'kimlik tarayıcıdan değil doğrulanmış ID oturumundan geldi');
+    assert.equal(body.email, id.email);
+    assert.equal(body.email_verified, true);
+    assert.equal(body.user_id, undefined);
+    seen.push({ path: target.pathname, body });
+    return new Response(JSON.stringify(target.pathname.endsWith('/catalog')
+      ? { ok: true, products: [{ id: 'p1', price: 150 }] }
+      : { ok: true, purchase: { id: 'buy_1' } }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const catalog = await call('/api/npass/id/pass/catalog', { id_user_id: 'usr_0000000000000000' }, id.H);
+    assert.equal(catalog.s, 200);
+    assert.equal(catalog.j.products[0].id, 'p1');
+    const purchase = await call('/api/npass/id/pass/purchase', { pid: 'p1', idem: 'pass-bridge-123456', email: 'spoof@example.com' }, id.H);
+    assert.equal(purchase.s, 200);
+    assert.equal(purchase.j.purchase.id, 'buy_1');
+    assert.deepEqual(seen.map(x => x.path), ['/api/ext/pass/catalog', '/api/ext/pass/purchase']);
+    assert.equal(seen[1].body.pid, 'p1');
+    assert.equal(seen[1].body.email, id.email, 'istek gövdesindeki sahte e-posta kimliği ezemez');
+  } finally { globalThis.fetch = originalFetch; }
+});

@@ -110,6 +110,43 @@ export function makeNexus(c) {
     return { ok: true, data };
   }
 
+  // Nexus Pass satın alımları Nexus Bank'ın merkezi kristal bakiyesinden yapılır.
+  // Kimlik bilgisi yalnızca doğrulanmış FOREVYE ID oturumundan alınır; istemci user_id seçemez.
+  async function idPassService(env, identity, path, extra = {}) {
+    if (!identity || !identity.emailVerified) {
+      return fail('Nexus Pass için FOREVYE ID e-posta doğrulaması gerekli.', 403, { code: 'id_email_unverified' });
+    }
+    if (!env.NEXUS_SECRET || env.NEXUS_SECRET.length < 16) {
+      return fail('Nexus Bank servis anahtarı sunucuda ayarlı değil.', 503, { code: 'pass_service_unavailable' });
+    }
+    const base = String(env.NEXUS_BANK_API_URL || '').replace(/\/+$/, '');
+    if (!/^https:\/\//i.test(base)) {
+      return fail('Nexus Bank API adresi geçersiz.', 503, { code: 'pass_service_unavailable' });
+    }
+    const raw = JSON.stringify({ ...extra, id_user_id: identity.id, email: identity.email, email_verified: true });
+    const ts = String(Date.now());
+    const signature = await serviceHmac(env.NEXUS_SECRET, ts + '.' + raw);
+    let response;
+    try {
+      response = await fetch(base + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-nx-timestamp': ts, 'x-nx-signature': signature },
+        body: raw, cache: 'no-store', signal: AbortSignal.timeout(10000)
+      });
+    } catch (_) {
+      return fail('Nexus Pass sunucusuna ulaşılamadı. Bağlantıyı kontrol edip tekrar dene.', 503, { code: 'pass_upstream_unavailable' });
+    }
+    const data = await response.json().catch(() => ({}));
+    // 200 + {ok:false,code:...} iş yanıtları (yetersiz bakiye vb.) korunur.
+    return json(data, response.status);
+  }
+
+  async function idPass(env, a, b, path) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('Nexus Pass için FOREVYE ID e-posta doğrulaması gerekli.', 403, { code: 'id_email_unverified' });
+    return idPassService(env, identity, path, b || {});
+  }
+
   async function idSync(env, a, b) {
     const u = await walletForId(env, a, b);
     if (u instanceof Response) return u;
@@ -370,6 +407,16 @@ export function makeNexus(c) {
       if (path === '/api/npass/id/subscriptions/purchase') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/purchase');
       if (path === '/api/npass/id/subscriptions/auto-renew') return idSubscriptionApi(req, env, a, b, '/api/subscriptions/auto-renew');
       if (path === '/api/npass/id/subscriptions/share-code') return idShareCode(env, req, a, b);
+      const passRoutes = {
+        '/api/npass/id/pass/state': '/api/ext/pass/state',
+        '/api/npass/id/pass/catalog': '/api/ext/pass/catalog',
+        '/api/npass/id/pass/purchases': '/api/ext/pass/purchases',
+        '/api/npass/id/pass/purchase': '/api/ext/pass/purchase',
+        '/api/npass/id/pass/share/create': '/api/ext/pass/share/create',
+        '/api/npass/id/pass/share/redeem': '/api/ext/pass/share/redeem',
+        '/api/npass/id/pass/share/revoke': '/api/ext/pass/share/revoke'
+      };
+      if (passRoutes[path]) return idPass(env, a, b, passRoutes[path]);
       return fail('Bulunamadı.', 404);
     }
     let u = null;

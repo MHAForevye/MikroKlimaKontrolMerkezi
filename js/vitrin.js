@@ -8,13 +8,8 @@
   var NS = 'http://www.w3.org/2000/svg';
 
   var art = {
-    gem: function () {   // çocuksu kristal: kalın çerçeve, yanaklar, gözler, gülümseme (Ayarlar ikonlarındaki ile aynı çizgi)
-      return '<svg viewBox="0 0 48 48" aria-hidden="true" focusable="false"><g stroke="#1e3a5f" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"><path d="M14 6h20l10 12-20 26L4 18z" fill="#7dd3fc"/><path d="M14 6h20l10 12H4z" fill="#e0f2fe"/><path d="M19 6l-3 12M29 6l3 12" fill="none" stroke-width="2.2"/></g>' +
-        '<path d="M10 14l2-3" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"/>' +
-        '<circle cx="15" cy="28" r="2.4" fill="#f9a8d4"/><circle cx="33" cy="28" r="2.4" fill="#f9a8d4"/>' +
-        '<circle cx="19.5" cy="25" r="1.9" fill="#4a3426"/><circle cx="28.5" cy="25" r="1.9" fill="#4a3426"/>' +
-        '<path d="M21 30q3 3.2 6 0" fill="none" stroke="#4a3426" stroke-width="2.2" stroke-linecap="round"/>' +
-        '<path d="M43 2.5v7M39.5 6h7" fill="none" stroke="#fde047" stroke-width="3" stroke-linecap="round"/></svg>';
+    gem: function () { // FOREVYE uygulamalarında ortak kristal para işareti
+      return '<img class="vt-crystal-asset" src="/assets/crystal.svg" alt="" aria-hidden="true">';
     },
     check: function () {
       return '<svg viewBox="0 0 32 32" aria-hidden="true" focusable="false"><path d="M6 17l7 7L26 8" fill="none" stroke="#1a5a1f" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M6 17l7 7L26 8" fill="none" stroke="#b6ffb0" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
