@@ -7,6 +7,21 @@
   var ID_FALLBACK = 'https://mhaforevye.github.io/forevye-id/';
   var KEY = 'mk_forevye_id_refresh_v1', META = 'mk_forevye_id_profile_v1', PENDING = 'mk_forevye_id_pkce_v1';
   var accessToken = '', refreshToken = '', profile = null, idUrl = ID_FALLBACK;
+  function sharedId() { return window.FOREVYE_ID && window.FOREVYE_ID.appId === APP ? window.FOREVYE_ID : null; }
+  function watchShared(shared) {
+    if (!shared || window.__MKID_SHARED_SESSION_WATCHED) return;
+    window.__MKID_SHARED_SESSION_WATCHED = true;
+    shared.subscribe(function (detail) {
+      if (detail && detail.status === 'connected') {
+        shared.getAccessToken(false).then(function (token) {
+          accessToken = token || ''; profile = shared.getUser() || profile;
+          show('FOREVYE ID bağlı' + (profile && (profile.username || profile.email) ? ': ' + (profile.username || profile.email) : '') + '.', !!accessToken);
+        }).catch(function (e) { show(e.message, false); });
+      } else if (!shared.isAuthenticated()) {
+        accessToken = ''; profile = null; show('FOREVYE ID bağlantısı henüz kurulmadı.', false);
+      }
+    });
+  }
   function read(key) { try { return localStorage.getItem(key) || ''; } catch (_) { return ''; } }
   function save(key, value) { try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key); } catch (_) {} }
   function b64url(bytes) { var s = ''; for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]); return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, ''); }
@@ -32,6 +47,14 @@
     else if (!refreshToken) { profile = null; save(META, ''); }
   }
   async function refresh() {
+    var shared = sharedId();
+    if (shared && shared.isAuthenticated()) {
+      await shared.ready;
+      accessToken = await shared.getAccessToken(true) || '';
+      profile = shared.getUser() || profile;
+      if (!accessToken) throw new Error('FOREVYE ID oturumu yenilenemedi.');
+      return true;
+    }
     if (!refreshToken) throw new Error('FOREVYE ID oturumu bulunamadı.');
     var d = await request('/identity/app/refresh', { refreshToken: refreshToken });
     accessToken = d.accessToken || ''; remember(d.refreshToken || '', profile);
@@ -39,6 +62,12 @@
     return true;
   }
   async function callback() {
+    var shared = sharedId();
+    if (shared) {
+      await shared.ready;
+      if (shared.isAuthenticated()) { accessToken = await shared.getAccessToken(false) || ''; profile = shared.getUser() || null; return !!accessToken; }
+      return false;
+    }
     var q = new URLSearchParams(location.search || ''), code = q.get('code'), state = q.get('state');
     if (!code && !state) return false;
     var pending = null; try { pending = JSON.parse(sessionStorage.getItem(PENDING) || 'null'); } catch (_) {}
@@ -52,6 +81,24 @@
     return true;
   }
   async function init() {
+    var shared = sharedId();
+    if (shared) {
+      try {
+        await shared.ready;
+        if (!shared.isAuthenticated()) watchShared(shared);
+        if (shared.isAuthenticated()) {
+          accessToken = await shared.getAccessToken(false) || ''; profile = shared.getUser() || null;
+          show('FOREVYE ID bağlı' + (profile && (profile.username || profile.email) ? ': ' + (profile.username || profile.email) : '') + '.', !!accessToken);
+          shared.subscribe(function (detail) {
+            if (detail.status === 'connected') {
+              shared.getAccessToken(false).then(function (token) { accessToken = token || ''; profile = shared.getUser() || profile; show('FOREVYE ID bağlı' + (profile && (profile.username || profile.email) ? ': ' + (profile.username || profile.email) : '') + '.', !!accessToken); }).catch(function (e) { show(e.message, false); });
+            } else { accessToken = ''; profile = null; show('FOREVYE ID bağlantısı henüz kurulmadı.', false); }
+          });
+          return !!accessToken;
+        }
+        // A previous version stored a separate MKID refresh token. Keep it usable until the user connects via FiD.
+      } catch (e) { show(e.message, false); return false; }
+    }
     try { var cfg = await request('/identity/client-config', null, 'GET'); if (cfg.idUrl) idUrl = cfg.idUrl; } catch (_) {}
     refreshToken = read(KEY); try { profile = JSON.parse(read(META) || 'null'); } catch (_) { profile = null; }
     try { if (await callback()) { show('FOREVYE ID bağlı' + (profile && profile.email ? ': ' + profile.email : '') + '.', true); return true; } } catch (e) { show(e.message, false); return false; }
@@ -62,6 +109,8 @@
     show('FOREVYE ID bağlantısı henüz kurulmadı.', false); return false;
   }
   async function login() {
+    var shared = sharedId();
+    if (shared) { await shared.ready; return shared.connect(); }
     var verifier = randomToken(48), state = randomToken(24), challenge = await digest(verifier);
     try { sessionStorage.setItem(PENDING, JSON.stringify({ verifier: verifier, state: state })); }
     catch (_) { throw new Error('Güvenli giriş oturumu başlatılamadı.'); }
@@ -69,6 +118,11 @@
     location.href = idUrl.replace(/\/?$/, '/') + '#/baglan?' + q.toString();
   }
   async function logout() {
+    var shared = sharedId();
+    if (shared && shared.isAuthenticated()) {
+      try { await shared.disconnect(); } finally { accessToken = ''; profile = null; show('FOREVYE ID bağlantısı kesildi.', false); }
+      return;
+    }
     if (refreshToken) { try { await request('/identity/app/revoke', { refreshToken: refreshToken }); } catch (_) {} }
     accessToken = ''; remember('', null); show('FOREVYE ID bağlantısı kesildi.', false);
   }
@@ -86,7 +140,7 @@
     refresh: refresh,
     accessToken: function () { return accessToken; },
     profile: function () { return profile; },
-    isAuthenticated: function () { return !!accessToken; }
+    isAuthenticated: function () { var shared = sharedId(); return !!(shared && shared.isAuthenticated()) || !!accessToken; }
   };
   // Mikro-Klima cüzdanı, ilk Banka isteğinden önce ID refresh/exchange işleminin
   // bitmesini bekler. Uzun açık sekmelerde 401 alırsa aynı refresh fonksiyonu

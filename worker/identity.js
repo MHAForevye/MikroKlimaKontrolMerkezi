@@ -56,6 +56,8 @@ export const ID_CFG = {
     { id: 'mikro-barkod', name: 'Mikro Barkod', scopes: ['kimlik'] },
     { id: 'mikro-element', name: 'Mikro Element', scopes: ['kimlik'] },
     { id: 'mikro-plan', name: 'Mikro Plan', scopes: ['kimlik'] },
+    { id: 'nexus-market', name: 'Nexus Market', description: 'Nexus kart ve topluluk pazarı.', category: 'finans', scopes: ['kimlik'] },
+    { id: 'asfalt-ruzgari', name: 'Asfalt Rüzgârı', description: 'Tarayıcı tabanlı sürüş oyunu.', category: 'eglence', scopes: ['kimlik'] },
     { id: 'nexus-gosel', name: 'Nexus Görsel', scopes: ['kimlik'] }
   ]
 };
@@ -493,6 +495,9 @@ export function makeIdentity(c) {
     ['mikro-barkod', ['mikro_barkod/', 'mikro-barkod/']],
     ['mikro-element', ['mikro_element/', 'mikro-element/']],
     ['mikro-plan', ['mikro_plan/', 'mikro-plan/']],
+    ['nexus-market', ['nexus-market/']],
+    ['asfalt-ruzgari', ['Asfalt-Ruzgari/', 'asfalt-ruzgari/']],
+    ['sanal-banka', ['forevye_nexus_bank/']],
     ['nexus-gosel', ['nexus-gosel/']]
   ];
   for (const [app, paths] of APP_PAGE_PATHS) {
