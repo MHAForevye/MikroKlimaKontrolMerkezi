@@ -19,7 +19,6 @@
 export const PINNED_ORIGINS = Object.freeze([
   'https://mhaforevye.github.io',
   'https://frovyes.github.io',
-  'https://forevye.github.io'
 ]);
 
 /* "https://x.github.io/yol/" gibi yola kaçmış bir değer de olsa yalnızca origin'e indirger; çözümlenemeyen değer (ör. "*") aynen kalır. */

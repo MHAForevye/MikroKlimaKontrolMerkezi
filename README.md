@@ -169,3 +169,12 @@ npm run deploy   # bump + testler + wrangler deploy
 ## <img src="docs/h-11.svg" alt="Gizlilik">
 
 Ayrıntılar için [gizlilik.html](gizlilik.html).
+
+
+## FOREVYE ID → Asfalt Rüzgârı → Nexus Banka
+
+- FOREVYE ID arayüzü `https://mhaforevye.github.io/forevye-id/` adresinde; Identity API ve Asfalt Rüzgârı banka köprüsü bu projedeki Mikro-Klima Worker'ında (`https://mikroklimakontrolmerkezi.forevye.workers.dev`) çalışır.
+- Asfalt istemcisi yalnızca `/api/asfalt-ruzgari/id/game/state` ve `/api/asfalt-ruzgari/id/game/convert` uçlarına, `asfalt-ruzgari` uygulamasına ait Bearer jetonuyla bağlanır.
+- Mikro-Klima Worker, ID jetonunu kendi D1 `id_app_sessions` tablosunda doğrular; doğrulanmış e-posta/ID bilgisini alır ve Nexus Banka'ya `NEXUS_SECRET` ile HMAC imzalı sunucu-sunucu isteği gönderir.
+- Nexus Worker ayrı Cloudflare hesabında `https://forevye-nexus.forevyenexus.workers.dev` adresindedir. O taraftaki `GIFTCARD_API_SECRET`, Mikro-Klima'daki `NEXUS_SECRET` ile aynı olmalıdır. Banka işlemleri Nexus'taki `/api/ext/game/account` ve `/api/ext/game/convert` uçlarında yürütülür.
+- Asfalt tarayıcısı Nexus Worker'ına doğrudan bağlanmaz; Nexus adresi, imza anahtarı veya banka servis sırrı istemciye konmaz. İki GitHub Pages origin'i (`mhaforevye.github.io`, `frovyes.github.io`) CORS allowlist'inde sabittir.

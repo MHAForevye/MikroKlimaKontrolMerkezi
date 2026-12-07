@@ -475,16 +475,10 @@ export function makeIdentity(c) {
     ['nexus-pass', 'https://mhaforevye.github.io/nexus-pass/'],
     ['mikro-klima', 'https://mikroklimakontrolmerkezi.forevye.workers.dev/']
   ];
-  // FOREVYE araçlarının GitHub Pages dönüş adresleri tam URL ile sabitlenir.
-  // Bu iki origin, worker/origins.js içindeki mevcut CORS allowlist'i ile aynıdır.
-  // Repo adı varyantları yalnızca bu paket içindeki gerçek proje adlarını kapsar; joker eşleşme yoktur.
-  // Asfalt Rüzgârı'nın mevcut yayını: forevye.github.io alan adı.
-  // Yalnızca kök ve bilinen depo yolları kabul edilir; joker yönlendirme yoktur.
-  PINNED_REDIRECTS.push(
-    ['asfalt-ruzgari', 'https://forevye.github.io/'],
-    ['asfalt-ruzgari', 'https://forevye.github.io/Asfalt-Ruzgari/'],
-    ['asfalt-ruzgari', 'https://forevye.github.io/asfalt-ruzgari/']
-  );
+  // FOREVYE uygulamalarının GitHub Pages dönüş adresleri aşağıdaki bilinen
+  // depo yolları ve iki gerçek yayın hesabı (frovyes + mhaforevye) üzerinden
+  // üretilir. Asfalt Rüzgârı'nın güncel yayını frovyes.github.io/Asfalt-Ruzgari/;
+  // artık kullanılmayan forevye.github.io adresi allowlist'e eklenmez.
   const APP_PAGE_PATHS = [
     ['mikro-qr', ['MikroQR/', 'mikroqr/', 'mikro-qr/', 'MikroQR/yerlestirici/', 'mikroqr/yerlestirici/', 'mikro-qr/yerlestirici/']],
     ['nexus-gorsel', ['nexus-gorsel/']],

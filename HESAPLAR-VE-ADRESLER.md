@@ -18,6 +18,25 @@ Sabit adresler: `https://mhaforevye.github.io` ve `https://frovyes.github.io`. J
 Bu adresler şunlar için her zaman izinlidir: `/identity/*` (FOREVYE ID), hesaplı Mağaza uçları (`/api/init`, `sync`, `buy`, …),
 Zamanlayıcı açık uçları (`ZP_ORIGIN` doluysa; boşsa eskisi gibi `*`) ve Nexus'ta Banka / Kart editörü / Market / Pass uçları.
 
+## Üretim adres haritası — iki GitHub + iki Cloudflare
+
+| Katman | Üretim adresi | Görevi |
+|---|---|---|
+| GitHub Pages — ana hesap | `https://mhaforevye.github.io` | FOREVYE ID arayüzü, Nexus Banka/Market/Pass |
+| GitHub Pages — ikinci hesap | `https://frovyes.github.io` | Asfalt Rüzgârı ve ikinci hesapta yayınlanan Mikro uygulamaları |
+| Cloudflare — Mikro-Klima hesabı | `https://mikroklimakontrolmerkezi.forevye.workers.dev` | FOREVYE ID API'si, Mikro-Klima API'si ve Asfalt'ın tarayıcıdan eriştiği ID/banka köprüsü |
+| Cloudflare — Nexus hesabı | `https://forevye-nexus.forevyenexus.workers.dev` | Banka defteri, FN bakiyesi ve imzalı dış oyun API'si |
+
+**Adreslerin doğru yönü:**
+
+- FOREVYE ID `config.js → API_BASE` ve Nexus `wrangler.toml → ID_API_URL` → Mikro-Klima Worker adresi.
+- Mikro-Klima `wrangler.toml → NEXUS_BANK_API_URL` → Nexus Worker adresi.
+- Nexus `wrangler.toml → GIFTCARD_API_URL` ve `MAIL_RELAY_URL` → Mikro-Klima Worker adresi.
+- Asfalt Rüzgârı `CFG.fid.api` → yalnızca Mikro-Klima Worker adresi. Tarayıcı Nexus Worker'ına doğrudan bağlanmaz.
+- Mikro-Klima `NEXUS_SECRET` ile Nexus `GIFTCARD_API_SECRET` aynı gizli değer olmalıdır. Bu anahtar hiçbir GitHub Pages dosyasına yazılmaz.
+
+Asfalt'ın banka akışı: `frovyes.github.io/Asfalt-Ruzgari/` → Mikro-Klima `/api/asfalt-ruzgari/id/game/*` → HMAC imzalı Nexus `/api/ext/game/*` → Banka defteri.
+
 ## Yeni bir site / GitHub hesabı eklemek
 1. `worker/origins.js` içindeki `PINNED_ORIGINS` listesine ekle.
 2. Aynı adresi forevye-nexus deposunda `src/lib/origins.js` → `PINNED_SITE_ORIGINS` listesine ekle.

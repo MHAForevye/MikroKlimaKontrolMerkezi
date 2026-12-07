@@ -40,7 +40,7 @@ NEXUS_BANK_API_URL = "https://forevye-nexus.forevyenexus.workers.dev"
 ID_ORIGIN = "https://mhaforevye.github.io"
 ID_SITE_URL = "https://mhaforevye.github.io/forevye-id/"
 # "FOREVYE ID ile giriş" izinli dönüş adresleri (uygulama=adres, virgülle). Aynı adresler worker/identity.js içinde de sabit (PINNED_REDIRECTS).
-ID_REDIRECTS = "sanal-banka=https://forevye-nexus.forevyenexus.workers.dev/api/auth/id/callback,nexus-pass=https://mhaforevye.github.io/nexus-pass/,mikro-klima=https://mikroklimakontrolmerkezi.forevye.workers.dev/"
+ID_REDIRECTS = "sanal-banka=https://forevye-nexus.forevyenexus.workers.dev/api/auth/id/callback,nexus-pass=https://mhaforevye.github.io/nexus-pass/,mikro-klima=https://mikroklimakontrolmerkezi.forevye.workers.dev/,asfalt-ruzgari=https://frovyes.github.io/Asfalt-Ruzgari/"
 # Nexus Pass, Zamanlayıcı ve kristal hesabı kullanan diğer Forevye siteleri MARKET_ORIGIN listesine eklenir (virgülle, sadece alan adı). Zamanlayıcı API CORS erişimi iki GitHub hesabını da kapsar: frovyes.github.io ve mhaforevye.github.io. Örnek:
 #   MARKET_ORIGIN = "https://mhaforevye.github.io,https://KULLANICI.github.io"
 # FOREVYE ID arayüzünün adresi (e-posta/parola kimliği): ID_ORIGIN = "https://KULLANICI.github.io"

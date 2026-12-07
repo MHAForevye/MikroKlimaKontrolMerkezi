@@ -916,6 +916,42 @@ export function makeNexus(c) {
   async function handle(path, req, env, b) {
     if (path === '/api/npass/products') return products();
     if (path === '/api/npass/product') return product(b);
+    // Asfalt Rüzgârı: tarayıcı yalnızca Mikro-Klima Worker'ına kendi app-scoped
+    // FOREVYE ID jetonuyla gelir. Nexus Banka'ya geçiş bu Worker'dan NEXUS_SECRET
+    // ile HMAC imzalı sunucudan-sunucuya yapılır; banka adresi tarayıcıya açılmaz.
+    if (path.startsWith('/api/asfalt-ruzgari/id/game/')) {
+      const a = await c.appAuth(env, req, 'asfalt-ruzgari');
+      if (!a) return fail('FOREVYE ID Asfalt Rüzgârı oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });
+      const identity = await idIdentity(env, a.uid, true);
+      if (!identity) return fail('Banka işlemi için doğrulanmış FOREVYE ID e-postası gerekli.', 403, { code: 'id_email_unverified' });
+
+      if (path === '/api/asfalt-ruzgari/id/game/state') {
+        const result = await bankService(env, identity, '/api/ext/game/account');
+        if (!result.ok) return fail(result.error || 'Banka bakiyesi alınamadı.', result.status || 503, { code: result.code || 'bank_unavailable' });
+        return json({ ok: true, fn: Number(result.data.fn) || 0, rate: Number(result.data.rate) || 1 });
+      }
+
+      if (path === '/api/asfalt-ruzgari/id/game/convert') {
+        const fn = Number(b.fn), idem = String(b.idem || '');
+        if (!Number.isSafeInteger(fn) || fn < 1 || fn > 10000) return fail('Dönüştürülecek FN miktarı 1–10000 arasında olmalı.', 400, { code: 'invalid_fn' });
+        if (!/^[A-Za-z0-9_-]{16,64}$/.test(idem)) return fail('İşlem anahtarı geçersiz.', 400, { code: 'invalid_idem' });
+        // Aynı kullanıcı + aynı istemci işlem anahtarı her tekrar denemesinde aynı
+        // banka referansını üretir; ağ kopması çift harcamaya yol açmaz.
+        const ref = 'gld_' + (await c.sha256hex('asfalt-ruzgari:' + a.uid + ':' + idem)).slice(0, 40);
+        const result = await bankService(env, identity, '/api/ext/game/convert', { fn, ref });
+        if (!result.ok) return fail(result.error || 'FN → ALTIN dönüşümü tamamlanamadı.', result.status || 503, { code: result.code || 'bank_conversion_failed' });
+        return json({
+          ok: true,
+          fn: Number(result.data.fn) || fn,
+          gold: Number(result.data.gold) || 0,
+          ref: result.data.txRef || ref,
+          fnBalance: Number(result.data.fnBalance) || 0,
+          replayed: !!result.data.replayed
+        });
+      }
+      return fail('Asfalt Rüzgârı oyun bağlantı yolu bulunamadı.', 404, { code: 'not_found' });
+    }
+
     if (path.startsWith('/api/mikro-klima/id/')) {
       const a = await c.appAuth(env, req, 'mikro-klima');
       if (!a) return fail('FOREVYE ID oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });

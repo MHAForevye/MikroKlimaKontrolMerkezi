@@ -889,7 +889,7 @@ async function route(req, env) {
   if (b === null) return fail('İstek çok büyük.', 413);
   if (open) return mantarRedeem(req, env, b, path.endsWith('/verify'), open);
 
-  if (path.startsWith('/api/npass/') || path.startsWith('/api/mikro-klima/id/') || path.startsWith('/api/app/id/subscriptions/')) return NEX.handle(path, req, env, b);
+  if (path.startsWith('/api/npass/') || path.startsWith('/api/mikro-klima/id/') || path.startsWith('/api/asfalt-ruzgari/id/game/') || path.startsWith('/api/app/id/subscriptions/')) return NEX.handle(path, req, env, b);
   if (path.startsWith('/api/timer-reward/')) {
     // Tek kimlik kaynağı FOREVYE ID'dir. Ödül hesabı doğrudan Nexus Banka'nın
     // id_links -> crystal_holdings tablolarına bağlanır; yedek anahtar/np_links kullanılmaz.
