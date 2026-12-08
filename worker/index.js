@@ -45,7 +45,8 @@ const CFG = {
   // Yeni uygulama ürünleri yalnızca gerçek Plus/Premium işlevi ve istemci kilidi hazır olduğunda eklenir.
   // İstemciden fiyat alınmaz; ürün, fiyat ve süre yalnızca bu Worker tarifesinden gelir.
   appSubscriptions: [
-    { app: 'cevaplar-kitabi', name: 'Cevaplar Kitabı', tiers: ['plus'], features: 'Günlük 5 açılış sınırının kaldırılması ve gizli Plus sayfası' }
+    { app: 'cevaplar-kitabi', name: 'Cevaplar Kitabı', tiers: ['plus'], features: 'Günlük 5 açılış sınırının kaldırılması ve gizli Plus sayfası' },
+    { app: 'mikro-plan', name: 'Mikro Plan', tiers: ['plus'], features: 'Çok katlı projeler, altlık görseli, pafta ve baskı, cetveller, keşif ve maliyet, kural kontrolü, DXF, paylaşım bağlantısı ve Game Lab' }
   ],
   // Hediye kartı: kristal kartla başka hesaba/cihaza taşınır. Tutar, şablon sayısı ve güvenlik ayarları sadece burada belirlenir.
   cards: {
@@ -735,7 +736,7 @@ function subscriptionCatalog() {
   out.push({id:app.app+'-'+plan.tier+'-'+plan.days,app:app.app,appName:app.name,tier:plan.tier,
    name:app.name+' '+(plan.tier==='plus'?'Plus':'Premium')+' · '+plan.days+' gün',
    price:plan.cost,durationSec:plan.days*86400,durationLabel:plan.days+' gün',
-   image:'/assets/subscriptions/'+app.app+'.png',description:app.features});
+   image:app.app==='mikro-plan'?'':'/assets/subscriptions/'+app.app+'.png',description:app.features});
  }
  return out;
 }
