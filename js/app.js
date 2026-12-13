@@ -986,16 +986,23 @@ function renderHero() {
   $('heroStats').innerHTML = st.map(x => '<div><div class="quick-item-title">' + x[0] + '</div><div class="quick-item-val">' + x[1] + '</div></div>').join('');
 }
 function openDay(i) { setMode('daily'); selectDay(i); showTab('today'); }
+/* 7 günlük bakış: yaşlılar için sade satır. Tam gün adı, kelimeyle hava ve yağış, büyük en yüksek sıcaklık. */
+const DAY_FULL = ['Pazar', 'Pazartesi', 'Salı', 'Çarşamba', 'Perşembe', 'Cuma', 'Cumartesi'];
+const SKY_WORD = { sun: 'Güneşli', moon: 'Açık', partly: 'Parçalı bulutlu', cloud: 'Bulutlu', rain: 'Yağmurlu', storm: 'Fırtınalı', snow: 'Karlı', fog: 'Sisli' };
+function dayFull(i) { return i === 0 ? 'Bugün' : i === 1 ? 'Yarın' : DAY_FULL[new Date(days[i].date + 'T00:00:00Z').getUTCDay()]; }
+function rainWord(mm) { return mm < 0.2 ? '' : mm < 2.5 ? 'az' : mm < 10 ? 'orta' : mm < 25 ? 'çok' : 'aşırı'; }
 function renderOutlook() {
   const box = $('outlook'); if (!box || !days.length) return;
   const D = days.slice(0, 7);
-  const lo = Math.min.apply(null, D.map(d => d.tmin)), hi = Math.max.apply(null, D.map(d => d.tmax)), span = Math.max(1, hi - lo);
   box.innerHTML = D.map((d, i) => {
-    const l = (d.tmin - lo) / span * 100, w = Math.max(6, (d.tmax - d.tmin) / span * 100);
-    return '<button type="button" class="out-row" data-act="openDay" data-arg="' + i + '" aria-label="' + dLabel(i) + ' gününü aç">' +
-      '<span class="out-day">' + dLabel(i) + '</span><span class="ico">' + wico(vizIcon(Object.assign({}, d.peak, { day: 1 }))) + '</span>' +
-      '<span class="out-t">' + Math.round(d.tmin) + '°</span><span class="out-bar"><span style="left:' + l + '%;width:' + w + '%"></span></span><span class="out-t">' + Math.round(d.tmax) + '°</span>' +
-      '<span class="out-r">' + d.rain.toFixed(1) + ' mm</span></button>';
+    const k = vizIcon(Object.assign({}, d.peak, { day: 1 })), rw = rainWord(d.rain);
+    const sky = SKY_WORD[k] || '';
+    const sub = !rw ? sky : k === 'rain' ? 'Yağmur: ' + rw : k === 'snow' ? 'Kar: ' + rw : sky + ' · yağış ' + rw;
+    return '<button type="button" class="out-row' + (rw ? ' wet' : '') + '" data-act="openDay" data-arg="' + i + '" aria-label="' + dayFull(i) + ': ' + sub + ', en yüksek ' + Math.round(d.tmax) + ' derece, en düşük ' + Math.round(d.tmin) + ' derece. Saatleri görmek için aç">' +
+      '<span class="ico">' + wico(k) + '</span>' +
+      '<span class="out-mid"><span class="out-day">' + dayFull(i) + '</span><span class="out-sub">' + sub + '</span></span>' +
+      '<span class="out-temps"><span class="out-hi">' + Math.round(d.tmax) + '°</span><span class="out-lo">En düşük ' + Math.round(d.tmin) + '°</span></span>' +
+      '<span class="ico chev">' + ico('chevron') + '</span></button>';
   }).join('');
 }
 

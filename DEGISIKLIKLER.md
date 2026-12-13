@@ -1,3 +1,9 @@
+# Bu yamada değişenler: 7 günlük bakış sadeleştirildi (yaşlılar için)
+- Satırlarda tam gün adı: Bugün, Yarın, Salı, Çarşamba... (eski "Pzt/Sal/Çar" kısaltmaları kalktı).
+- Sıcaklık çubuğu ve "10.4 mm" kalktı. Yerine büyük en yüksek sıcaklık, altında "En düşük" ve yağış kelimeyle (Yağmur: az / orta / çok / aşırı).
+- Satır büyüdü, sağında ">" işareti var; başlığın altında "Bir güne dokun, saat saat gör." yazıyor.
+- Sunucuya, Worker'a, D1'e, giriş/mağaza koduna dokunulmadı. Değişen: js/app.js, css/style.css, index.html, sw.js (sürüm numaraları).
+
 # Bu sürümde değişenler
 
 ## Yeni tasarım (profesyonel, Apple tarzı)
