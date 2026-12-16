@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 
 const root = new URL('../', import.meta.url);
 const read = p => readFile(new URL(p, root), 'utf8');
@@ -25,7 +26,7 @@ test('daily reward routes resolve the ID app session to the linked crystal walle
   assert.ok(rewards.includes('id_user_id: identity.idUserId'));
 });
 
-test('timer performs PKCE, token refresh, and account-link status checks', async () => {
+test('timer performs PKCE, token refresh, and account-link status checks', { skip: existsSync(new URL('../Zamanlayici/daily-reward.js', import.meta.url)) ? false : 'Zamanlayıcı sibling repo is not included in this source archive' }, async () => {
   const app = await read('../Zamanlayici/daily-reward.js');
   assert.ok(app.includes('/identity/token/exchange'));
   assert.ok(app.includes('/identity/app/refresh'));
@@ -33,7 +34,7 @@ test('timer performs PKCE, token refresh, and account-link status checks', async
   assert.ok(app.includes('refreshToken'));
 });
 
-test('customization panel is stacked and mobile sheet prevents horizontal overflow', async () => {
+test('customization panel is stacked and mobile sheet prevents horizontal overflow', { skip: existsSync(new URL('../Zamanlayici/style.css', import.meta.url)) ? false : 'Zamanlayıcı sibling repo is not included in this source archive' }, async () => {
   const css = await read('../Zamanlayici/style.css');
   assert.ok(css.includes('grid-template-columns:minmax(0,1fr)'));
   assert.ok(css.includes('overflow-x:hidden'));

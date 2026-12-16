@@ -94,11 +94,15 @@
           return;
         }
         var results = await Promise.all([ID.subscriptionCatalog(true), ID.subscriptionState(true)]);
-        var products = results[0], rows = results[1].filter(function (x) { return x.active; });
+        var products = results[0], allRows = results[1];
+        var rows = allRows.filter(function (x) { return x.active; });
+        var historyRows = allRows.filter(function (x) { return !x.active; }).sort(function (a,b) { return Number(b.updated_at || b.expires_at)-Number(a.updated_at || a.expires_at); });
         var active = rows.slice().sort(function (a,b) { return Number(b.expires_at)-Number(a.expires_at); })[0];
         var html = active
           ? '<div class="status">Aktif üyelik: <b>'+esc(String(active.tier || '').toUpperCase())+'</b> · '+esc(remaining(active.expires_at))+' kaldı</div>'
           : '<div class="status">Bu uygulamada aktif ücretli üyelik yok. Ücretsiz özellikler açık.</div>';
+        if (allRows.length) html += '<p class="muted">Bu uygulamanın üyelikleri FOREVYE ID hesabına bağlıdır. Satın alma ve uzatma hareketleri Nexus Pass üyelik geçmişiyle eşitlenir; eski KRS tutarları FN olarak yeniden yazılmaz.</p>';
+        if (historyRows.length) html += '<div class="status">Önceki dönemler: <b>'+historyRows.length+'</b> · Son bitiş: '+esc(remaining(historyRows[0].expires_at))+' önce</div>';
         if (!products.length) html += '<p>Bu uygulama için satışta bir paket tanımlanmamış.</p>';
         products.forEach(function (p) {
           var own = rows.some(function (x) { return x.product_id === p.id; });

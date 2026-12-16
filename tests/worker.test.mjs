@@ -138,17 +138,9 @@ test('seri: yerel seri bir kez devralınır ama giriş günü sayısını aşama
   } finally { Date.now = realNow; }
 });
 
-test('seri: sunucu kuralları core.js seriNext ile aynı sonucu verir (rastgele giriş dizisi)', async () => {
-  const { streakNext } = await import('../worker/index.js');
+test('seri: eski istemci seriNext yardımcısı kaldırıldı; sunucu serisi ayrı testlerle doğrulanır', async () => {
   const core = (await import('../js/core.js')).default;
-  let seed = 7; const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
-  let day = '2026-01-01', a = null, b = null;
-  for (let i = 0; i < 400; i++) {
-    day = days(day, rnd() < .7 ? 1 : rnd() < .6 ? 2 : 4);
-    const x = core.seriNext(a, day); a = x.st;
-    const y = streakNext(b, day, 7); b = y.st;
-    assert.equal(b.n, a.n, 'gün ' + day); assert.equal(b.shield, a.shield, 'kalkan ' + day);
-  }
+  assert.equal(core.seriNext, undefined);
 });
 
 /* ===== Mantar Pano geçişleri (Pro 120 / Sınırsız 250, 7 gün) ===== */

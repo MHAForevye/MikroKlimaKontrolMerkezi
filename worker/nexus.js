@@ -580,6 +580,15 @@ export function makeNexus(c) {
   async function idPass(env, a, b, path) {
     const identity = await idIdentity(env, a.uid, true);
     if (!identity) return fail('Nexus Pass için FOREVYE ID e-posta doğrulaması gerekli.', 403, { code: 'id_email_unverified' });
+    if (path === '/api/ext/pass/state' || path === '/api/ext/pass/purchases') {
+      const syncResponse = await idSubscriptionApi(new Request('https://internal.local/api/subscriptions/state', { method: 'POST' }), env, a, b || {}, '/api/subscriptions/state');
+      if (!syncResponse.ok) return syncResponse;
+      const syncPayload = await syncResponse.json().catch(() => ({}));
+      if (syncPayload.legacyPassSync && !syncPayload.legacyPassSync.ok) {
+        return fail('Eski üyelik kaydı şu anda Nexus Pass ile eşitlenemedi. Üyeliğin silinmedi; sayfayı yenileyerek güvenli aktarımı tekrar deneyebilirsin.', 503,
+          { code: 'legacy_pass_sync_pending', retryable: true });
+      }
+    }
     return idPassService(env, identity, path, b || {});
   }
 
@@ -716,6 +725,60 @@ export function makeNexus(c) {
     }
   }
 
+  async function syncLegacySubscriptionsToBank(env, a, u, identity) {
+    // Legacy subscription rows are mirrored to Nexus Pass without charging again.
+    // KRS amounts remain labeled KRS and are never converted to FN.
+    const subs = (await env.DB.prepare(`SELECT s.product_id,s.app,s.tier,s.name,s.unit_cost,s.duration_sec,
+        s.starts_at,s.expires_at,s.status,s.updated_at,
+        CASE WHEN COUNT(o.id)>0 THEN COALESCE(SUM(o.cost),0) ELSE MAX(s.unit_cost,0) END AS legacy_price,COUNT(o.id) AS orders_count,
+        COALESCE(MIN(o.created_at),s.starts_at) AS first_order_at
+      FROM subscriptions s LEFT JOIN subscription_orders o
+        ON o.uid=s.uid AND o.product_id=s.product_id
+      WHERE s.uid=? GROUP BY s.uid,s.product_id`)
+      .bind(u.id).all()).results || [];
+    if (!subs.length) return { ok: true, imported: 0, purchases: 0 };
+    const records = [];
+    const appLabel = value => ({ mantarpano: 'Mantar Pano', zamanlayici: 'Zamanlayıcı', 'retro-camera': 'Retro Camera' }[String(value)] || String(value || 'FOREVYE uygulaması'));
+    const secMs = value => Math.max(0, Math.floor(Number(value || 0))) * 1000;
+    for (const row of subs) {
+      const productId = String(row.product_id || '').slice(0, 80);
+      const app = appLabel(row.app);
+      const name = String(row.name || (app + ' ' + String(row.tier || 'üyelik'))).slice(0, 140);
+      const starts = Math.max(0, Math.floor(Number(row.starts_at || 0)));
+      const expires = Math.max(0, Math.floor(Number(row.expires_at || 0)));
+      if (!productId || !starts || expires <= starts) continue;
+      const status = String(row.status) === 'cancelled' ? 'cancelled' : (expires > nowSec() ? 'active' : 'expired');
+      records.push({ record_type: 'entitlement', source_system: 'microklima_subscriptions',
+        source_ref: String(u.id) + ':' + productId, product_id: productId, app, name,
+        legacy_price: Math.max(0, Math.floor(Number(row.legacy_price || 0))), currency: 'KRS',
+        duration_sec: Math.min(315360000, expires - starts), starts_at: secMs(starts), expires_at: secMs(expires),
+        created_at: secMs(row.first_order_at || starts), orders_count: Math.max(1, Number(row.orders_count || 0)), status });
+      const orders = (await env.DB.prepare(`SELECT id,periods,cost,created_at FROM subscription_orders
+        WHERE uid=? AND product_id=? ORDER BY created_at ASC,id ASC LIMIT 100`)
+        .bind(u.id, row.product_id).all()).results || [];
+      for (const order of orders) {
+        const periods = Math.max(1, Math.min(1000, Math.floor(Number(order.periods || 1))));
+        records.push({ record_type: 'purchase', source_system: 'microklima_subscription_orders',
+          source_ref: String(u.id) + ':' + String(order.id), product_id: productId, app, name,
+          legacy_price: Math.max(0, Math.floor(Number(order.cost || 0))), currency: 'KRS',
+          duration_sec: Math.min(315360000, Math.floor(Number(row.duration_sec || 0)) * periods),
+          starts_at: 0, expires_at: 0, created_at: secMs(order.created_at || row.first_order_at || starts),
+          orders_count: 1, status: 'success' });
+      }
+    }
+    let imported = 0, purchases = 0;
+    // Keep the signed bridge payload below its 12 KB request cap.
+    for (let i = 0; i < records.length; i += 15) {
+      const chunk = records.slice(i, i + 15);
+      const result = await bankService(env, identity, '/api/ext/pass/import-legacy', { records: chunk });
+      if (!result.ok || result.data?.ok !== true) return { ok: false, status: result.status || 503,
+        error: result.error || 'Eski üyelikler Nexus Pass geçmişine aktarılamadı.' };
+      imported += Number(result.data.imported || 0);
+      purchases += chunk.filter(x => x.record_type === 'purchase').length;
+    }
+    return { ok: true, imported, purchases };
+  }
+
   async function idSubscriptionApi(req, env, a, b, path) {
     const identity = await idIdentity(env, a.uid, true);
     if (!identity) return fail('Nexus Pass için doğrulanmış FOREVYE ID gerekli.', 403, { code: 'id_email_unverified' });
@@ -730,11 +793,15 @@ export function makeNexus(c) {
     if (!prepared.ok) return prepared;
     await ensureIdWalletSchema(env);
     await migrateLegacyPasses(env, u);
+    // Mirror historic KRS rights and order history into the central Pass account.
+    // Failure is recorded in the response and retried on the next read; it never
+    // rolls back an already completed local/bank payment or charges the user again.
+    const legacyPassSync = await syncLegacySubscriptionsToBank(env, a, u, identity);
     // Eski ID aboneliklerinin yerel wallet.bal üzerinden otomatik tahsilat yapmasını kapat.
     await env.DB.prepare("UPDATE subscriptions SET auto_renew=0,updated_at=? WHERE uid=? AND auto_renew<>0")
       .bind(nowSec(), u.id).run();
     if (path === '/api/subscriptions/auto-renew' && b && b.enabled === true) {
-      return fail('Otomatik yenileme kapalı. Aboneliği Banka kristal bakiyenle elle uzatabilirsin.', 409, { code: 'bank_manual_renewal' });
+      return fail('Eski KRS aboneliklerinde otomatik yenileme kapalı. Süreyi uygulamanın üyelik ekranından elle uzatabilirsin.', 409, { code: 'bank_manual_renewal' });
     }
     const opts = { balance: bankBalance, bankOnly: true };
     if (path === '/api/subscriptions/purchase') {
@@ -745,7 +812,9 @@ export function makeNexus(c) {
         });
       };
     }
-    return subscriptionApi(req, env, u, path, b, opts);
+    const response = await subscriptionApi(req, env, u, path, b, opts);
+    const payload = await response.clone().json().catch(() => ({}));
+    return json(Object.assign({}, payload, { legacyPassSync }), response.status);
   }
 
   async function idPackPurchase(env, a, b) {
@@ -994,6 +1063,8 @@ export function makeNexus(c) {
         '/api/npass/id/pass/catalog': '/api/ext/pass/catalog',
         '/api/npass/id/pass/purchases': '/api/ext/pass/purchases',
         '/api/npass/id/pass/purchase': '/api/ext/pass/purchase',
+        '/api/npass/id/pass/payment-sources': '/api/ext/pass/payment-sources',
+        '/api/npass/id/pass/auto-renew': '/api/ext/pass/auto-renew',
         '/api/npass/id/pass/share/create': '/api/ext/pass/share/create',
         '/api/npass/id/pass/share/redeem': '/api/ext/pass/share/redeem',
         '/api/npass/id/pass/share/revoke': '/api/ext/pass/share/revoke'

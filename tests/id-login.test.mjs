@@ -104,6 +104,35 @@ test('google: giriş yapmış kullanıcı Google bağlar; başkasının Google h
   } finally { globalThis.fetch = realFetch; }
 });
 
+test('ID 2FA kurtarma kodları: yalnızca özet saklanır, 10 kod üretilir ve her kod tek kez kullanılabilir', { skip }, async () => {
+  const { env, call } = await setup();
+  const u = await mkUser(env, call, 'recovery-codes@forevye.test');
+  const start = await call('/identity/2fa/enable', { method: 'email', password: 'Parola12345' }, u.H);
+  assert.equal(start.s, 200);
+  const enabled = await call('/identity/2fa/enable', { code: lastCode(env) }, u.H);
+  assert.equal(enabled.s, 200, JSON.stringify(enabled.j));
+  assert.equal(enabled.j.recoveryCodes.length, 10);
+  const first = enabled.j.recoveryCodes[0];
+  assert.match(first, /^[0-9A-F]{5}(?:-[0-9A-F]{5}){3}$/);
+  const rows = env.db.prepare('SELECT hash FROM id_recovery_codes WHERE uid=?').all((await call('/identity/profile', undefined, u.H, 'GET')).j.userId);
+  assert.equal(rows.length, 10);
+  assert.ok(rows.every(x => x.hash !== first && /^[a-f0-9]{64}$/.test(x.hash)), 'yalnızca SHA-256 özetleri saklanır');
+
+  const challenge = await call('/identity/login', { email: 'recovery-codes@forevye.test', password: 'Parola12345' });
+  assert.equal(challenge.j.twoFactorRequired, true);
+  const login = await call('/identity/login', { email: 'recovery-codes@forevye.test', challengeId: challenge.j.challengeId, code: first, recoveryCode: true });
+  assert.equal(login.s, 200, JSON.stringify(login.j));
+  assert.ok(login.j.accessToken);
+
+  const replayChallenge = await call('/identity/login', { email: 'recovery-codes@forevye.test', password: 'Parola12345' });
+  const replay = await call('/identity/login', { email: 'recovery-codes@forevye.test', challengeId: replayChallenge.j.challengeId, code: first, recoveryCode: true });
+  assert.equal(replay.j.code, 'RECOVERY_CODE_INVALID', 'aynı kurtarma kodu ikinci kez geçmez');
+
+  const disable = await call('/identity/2fa/disable', { password: 'Parola12345' }, u.H);
+  assert.equal(disable.s, 200);
+  assert.equal(env.db.prepare('SELECT COUNT(*) AS n FROM id_recovery_codes WHERE uid=?').get((await call('/identity/profile', undefined, u.H, 'GET')).j.userId).n, 0, '2FA kapanınca kullanılmamış kodlar silinir');
+});
+
 /* ===== Uygulama girişi (kod + PKCE) ===== */
 const verifier = () => randomBytes(32).toString('base64url');
 const chal = v => createHash('sha256').update(v).digest('base64url');
@@ -249,4 +278,56 @@ test('Sabitlenmiş yönlendirme: panelde ID_REDIRECTS olmasa da sanal-banka, nex
   }
   const bad = await call('/identity/authorize/info', { app: 'sanal-banka', redirect: 'https://evil.example/cb' }, u.H);
   assert.equal(bad.j.code, 'BAD_REDIRECT');
+});
+
+test('Passport cihaz eşleştirme: süreli QR isteği, açık telefon onayı, PKCE exchange ve tek kullanımlık kod', { skip }, async () => {
+  const { env, call } = await setup();
+  const { H } = await mkUser(env, call, 'passport-qr@forevye.test');
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const request = {
+    app: 'nexus-pass', redirect: 'https://pass.example/nexus-pass/',
+    state: 'passport_state_123', challenge
+  };
+  const started = await call('/identity/device/start', request, {}, 'POST');
+  assert.equal(started.s, 200, JSON.stringify(started.j));
+  assert.equal(started.j.expiresIn, 180);
+  const { requestId, approvalToken, pollToken } = started.j;
+  assert.match(requestId, /^[a-f0-9]{32}$/);
+  assert.equal((await call('/identity/device/info', { requestId, token: approvalToken })).j.app.id, 'nexus-pass');
+  assert.equal((await call('/identity/device/poll', { requestId, pollToken })).j.status, 'pending');
+  const approved = await call('/identity/device/decision', { requestId, token: approvalToken, approve: true }, H);
+  assert.equal(approved.s, 200, JSON.stringify(approved.j));
+  assert.equal(approved.j.status, 'approved');
+  const polled = await call('/identity/device/poll', { requestId, pollToken });
+  assert.equal(polled.j.status, 'approved');
+  const polledAgain = await call('/identity/device/poll', { requestId, pollToken });
+  assert.equal(polledAgain.j.redirect, polled.j.redirect, 'kayıp poll cevabı aynı kodla güvenle tekrar alınır');
+  const callback = new URL(polled.j.redirect);
+  assert.equal(callback.searchParams.get('state'), request.state);
+  const exchanged = await call('/identity/token/exchange', {
+    app: request.app, redirect: request.redirect, code: callback.searchParams.get('code'), verifier
+  });
+  assert.equal(exchanged.s, 200, JSON.stringify(exchanged.j));
+  assert.ok(exchanged.j.accessToken);
+  const replay = await call('/identity/token/exchange', {
+    app: request.app, redirect: request.redirect, code: callback.searchParams.get('code'), verifier
+  });
+  assert.equal(replay.j.code, 'CODE_INVALID', 'authorization code ikinci kez kullanılamaz');
+  assert.equal((await call('/identity/device/decision', { requestId, token: approvalToken, approve: true }, H)).j.code, 'DEVICE_EXPIRED');
+});
+
+test('Passport cihaz eşleştirme: yanlış redirect ve hatalı QR sırrı reddedilir, istek reddedilebilir', { skip }, async () => {
+  const { env, call } = await setup();
+  const { H } = await mkUser(env, call, 'passport-deny@forevye.test');
+  const verifier = randomBytes(32).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const base = { app: 'nexus-pass', state: 'passport_state_456', challenge };
+  assert.equal((await call('/identity/device/start', { ...base, redirect: 'https://evil.example/callback' })).j.code, 'BAD_REDIRECT');
+  const started = await call('/identity/device/start', { ...base, redirect: 'https://pass.example/nexus-pass/' });
+  const { requestId, approvalToken, pollToken } = started.j;
+  assert.equal((await call('/identity/device/info', { requestId, token: approvalToken + 'x' })).j.code, 'DEVICE_EXPIRED');
+  const denied = await call('/identity/device/decision', { requestId, token: approvalToken, approve: false }, H);
+  assert.equal(denied.j.status, 'denied');
+  assert.equal((await call('/identity/device/poll', { requestId, pollToken })).j.status, 'denied');
 });

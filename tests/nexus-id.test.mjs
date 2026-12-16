@@ -60,6 +60,22 @@ test('npass: ürün listesi, yetersiz bakiye, başarılı alım, aynı anahtar t
 
 /* ===== Nexus bankası: hediye kartı ===== */
 const sign = (secret, ts, raw) => createHmac('sha256', secret).update(ts + '.' + raw).digest('hex');
+function installFakeBank(env) {
+  env.NEXUS_BANK_API_URL = 'https://bank.test';
+  const original = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.origin !== env.NEXUS_BANK_API_URL) return original(input, init);
+    const raw = String(init.body || '{}'), ts = init.headers?.['x-nx-timestamp'];
+    assert.equal(init.headers?.['x-nx-signature'], sign(env.NEXUS_SECRET, ts, raw), 'test bank request HMAC signature');
+    const path = url.pathname;
+    if (path === '/api/ext/crystal/account') return new Response(JSON.stringify({ ok: true, linked: true, qty: 1000000000, crystals: 100000 }), { status: 200 });
+    if (path === '/api/ext/crystal/deposit') return new Response(JSON.stringify({ ok: true, credited: true, balanceQty: 1000000000, crystals: 100000 }), { status: 200 });
+    if (path === '/api/ext/crystal/spend') return new Response(JSON.stringify({ ok: true, spent: true, balanceQty: 1000000000, crystals: 100000 }), { status: 200 });
+    throw new Error('Unexpected test bank path: ' + path);
+  };
+  return () => { globalThis.fetch = original; };
+}
 test('ext hediye kartı: imza zorunlu; kart bozdurulur; aynı kullanıcı tekrarı aynı sonucu verir; başkası kullanamaz', { skip }, async () => {
   const { env, call, raw, user } = await setup(); const a = await user(500);
   const c = (await call('/api/card/create', { n: 200, tpl: 1 }, a.h)).j.card;
@@ -130,7 +146,7 @@ test('id: TOTP 2FA kurulum ve iki adımlı giriş; fotoğraf yükleme/24 saat ku
   assert.equal((await call('/identity/2fa/enable', { method: 'totp', password: 'yanlis' }, H)).s, 401);
   const st = await call('/identity/2fa/enable', { method: 'totp', password: 'Parola12345' }, H); assert.match(st.j.uri, /^otpauth:\/\/totp\//);
   assert.equal((await call('/identity/2fa/enable', { code: '123456' }, H)).j.code, 'CODE_INVALID');
-  assert.equal((await call('/identity/2fa/enable', { code: totp(st.j.secret) }, H)).j.twoFactor.method, 'totp');
+  const enabled = await call('/identity/2fa/enable', { code: totp(st.j.secret) }, H); assert.equal(enabled.j.twoFactor.method, 'totp'); assert.equal(enabled.j.recoveryCodes.length, 10);
   const c1 = await call('/identity/login', { email: 'e@f.co', password: 'Parola12345' }); assert.equal(c1.j.twoFactorRequired, true); assert.ok(!c1.j.accessToken);
   assert.equal((await call('/identity/login', { email: 'e@f.co', challengeId: c1.j.challengeId, code: '000000' })).j.code, 'CODE_INVALID');
   const c2 = await call('/identity/login', { email: 'e@f.co', challengeId: c1.j.challengeId, code: totp(st.j.secret) }); assert.ok(c2.j.accessToken);
@@ -179,8 +195,9 @@ async function passAppSession(env, call, email = 'pass-id@example.com') {
     H: { Authorization: 'Bearer ' + exchange.j.accessToken }, email };
 }
 
-test('Nexus Pass ID: satın alma üyeliği doğrudan ID hesabına tanımlar; paylaşım kodu yalnızca istenince üretilir', { skip }, async () => {
+test('Nexus Pass ID: satın alma üyeliği doğrudan ID hesabına tanımlar; paylaşım kodu yalnızca istenince üretilir', { skip }, async (t) => {
   const { env, call } = await setup();
+  t.after(installFakeBank(env));
   const id = await passAppSession(env, call);
   const sync = await call('/api/npass/id/sync', {}, id.H);
   assert.equal(sync.s, 200, JSON.stringify(sync.j));
@@ -219,8 +236,9 @@ test('Nexus Pass ID: satın alma üyeliği doğrudan ID hesabına tanımlar; pay
   assert.equal(third.s, 409, 'üçüncü cihaz mevcut 2 cihaz sınırını aşamaz');
 });
 
-test('Nexus Pass ID: eski satın alınmış Mantar kodu ID üyeliğine taşınır ve aynı kod paylaşılabilir kalır', { skip }, async () => {
+test('Nexus Pass ID: eski satın alınmış Mantar kodu ID üyeliğine taşınır ve aynı kod paylaşılabilir kalır', { skip }, async (t) => {
   const { env, call } = await setup();
+  t.after(installFakeBank(env));
   const old = await call('/api/init');
   await call('/api/admin/add', { to: old.j.id, n: 1000 }, { 'X-MK-Admin': 'x'.repeat(24) });
   const bought = await call('/api/pass/buy', { tier: 'pro' }, { Authorization: 'Bearer ' + old.j.id + '.' + old.j.token });
@@ -239,61 +257,15 @@ test('Nexus Pass ID: eski satın alınmış Mantar kodu ID üyeliğine taşını
 });
 
 
-test('Nexus Pass kristal aktarımı: banka yanıtı kaybolursa aynı referansla yeniden dener, iki tarafta çift bakiye oluşturmaz', { skip }, async () => {
+test('Nexus Pass eski kristal aktarım endpointi kapalıdır; Nexus Bank tek bakiye kaynağıdır', { skip }, async (t) => {
   const { env, call } = await setup();
-  const id = await passAppSession(env, call, 'crystal-transfer-id@example.com');
-  const sync = await call('/api/npass/id/sync', {}, id.H);
-  assert.equal(sync.s, 200);
-  const link = env.db.prepare('SELECT site_id FROM np_links WHERE uid=?').get(id.uid);
-  env.db.prepare('UPDATE users SET bal=500 WHERE id=?').run(link.site_id);
-  env.NEXUS_BANK_API_URL = 'https://bank.test';
-  env.NEXUS_SECRET = 'shared-mikro-bank-secret-for-test';
-
-  const nativeFetch = globalThis.fetch;
-  const deposits = new Map();
-  let depositCalls = 0, loseFirstResponse = true;
-  globalThis.fetch = async (input, init = {}) => {
-    const url = String(input);
-    const raw = String(init.body || '{}');
-    const ts = init.headers['x-nx-timestamp'];
-    const sig = init.headers['x-nx-signature'];
-    assert.equal(sig, createHmac('sha256', env.NEXUS_SECRET).update(ts + '.' + raw).digest('hex'), 'bankaya giden istek HMAC ile imzalı');
-    const body = JSON.parse(raw);
-    if (url.endsWith('/api/ext/crystal/deposit')) {
-      depositCalls++;
-      if (!deposits.has(body.ref)) deposits.set(body.ref, body.qty);
-      if (loseFirstResponse) { loseFirstResponse = false; throw new Error('simulated response timeout after bank commit'); }
-      const qty = [...deposits.values()].reduce((a, b) => a + b, 0);
-      return new Response(JSON.stringify({ ok: true, credited: false, replayed: true, balanceQty: qty, crystals: qty / 10000 }), { status: 200 });
-    }
-    if (url.endsWith('/api/ext/crystal/account')) {
-      const qty = [...deposits.values()].reduce((a, b) => a + b, 0);
-      return new Response(JSON.stringify({ ok: true, linked: true, qty, crystals: qty / 10000 }), { status: 200 });
-    }
-    throw new Error('unexpected bank URL ' + url);
-  };
-  try {
-    const idem = 'transfer-retry-123456789';
-    const first = await call('/api/npass/id/crystal/transfer', { crystals: 12, idem }, id.H);
-    assert.equal(first.s, 503);
-    assert.equal(first.j.pending, true, JSON.stringify(first.j));
-    assert.equal(deposits.size, 1);
-    assert.equal([...deposits.values()][0], 120000);
-
-    const retry = await call('/api/npass/id/crystal/transfer', { crystals: 12, idem }, id.H);
-    assert.equal(retry.s, 200, JSON.stringify(retry.j));
-    assert.equal(retry.j.transferred, 12);
-    assert.equal(retry.j.bank.crystals, 12);
-    assert.equal(depositCalls, 2, 'ikinci istek aynı referansı bankaya yeniden gönderdi');
-    assert.equal(deposits.size, 1, 'banka tarafında bir adet yatırma kaydı kaldı');
-    assert.equal(env.db.prepare('SELECT bal FROM users WHERE id=?').get(link.site_id).bal, 488,
-      'Mikro-Klima cüzdanından yalnızca bir kez düşüldü');
-
-    const finalRetry = await call('/api/npass/id/crystal/transfer', { crystals: 12, idem }, id.H);
-    assert.equal(finalRetry.s, 200);
-    assert.equal(finalRetry.j.repeated, true);
-    assert.equal(depositCalls, 2, 'tamamlanmış transfer artık yeniden yatırılmaz');
-  } finally { globalThis.fetch = nativeFetch; }
+  t.after(installFakeBank(env));
+  const id = await passAppSession(env, call, 'crystal-transfer-legacy@example.com');
+  const state = await call('/api/npass/id/crystal/state', {}, id.H);
+  assert.notEqual(state.s, 401, 'doğrulanmış ID oturumu kristal durumunu okuyabilir');
+  const transfer = await call('/api/npass/id/crystal/transfer', { crystals: 12, idem: 'legacy-transfer-12345' }, id.H);
+  assert.equal(transfer.s, 410);
+  assert.equal(transfer.j.code, 'bank_is_source');
 });
 
 test('Nexus Pass ID köprüsü: Klima Worker imzalı olarak banka API uçlarına aktarır', { skip }, async () => {
@@ -510,4 +482,50 @@ test('uygulama kapsamlı ID aboneliği: app token yalnız kendi uygulama yolunda
     const wrong = await call('/api/app/id/subscriptions/mikro-simulasyon/state', {}, id.H);
     assert.equal(wrong.s, 401, 'bir uygulamanın app tokenı diğer uygulamada geçmez');
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('Nexus Pass legacy import: old KRS membership and its order history are mirrored once without FN charge', { skip }, async (t) => {
+  const { env, call } = await setup();
+  const originalFetch = globalThis.fetch;
+  env.NEXUS_BANK_API_URL = 'https://bank.test';
+  const imported = [];
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input));
+    if (url.origin !== env.NEXUS_BANK_API_URL) return originalFetch(input, init);
+    const raw = String(init.body || '{}');
+    const ts = init.headers?.['x-nx-timestamp'];
+    assert.equal(init.headers?.['x-nx-signature'], sign(env.NEXUS_SECRET, ts, raw), 'legacy aktarımı HMAC imzalı olmalı');
+    if (url.pathname === '/api/ext/crystal/account') {
+      return new Response(JSON.stringify({ ok: true, linked: true, qty: 9000000, crystals: 900 }), { status: 200 });
+    }
+    if (url.pathname === '/api/ext/crystal/deposit') {
+      return new Response(JSON.stringify({ ok: true, credited: true, balanceQty: 9000000, crystals: 900 }), { status: 200 });
+    }
+    if (url.pathname === '/api/ext/pass/import-legacy') {
+      const body = JSON.parse(raw);
+      imported.push(...body.records);
+      return new Response(JSON.stringify({ ok: true, imported: body.records.length, entitlements: 1, purchases: 1, charged: false }), { status: 200 });
+    }
+    if (url.pathname === '/api/ext/pass/state') {
+      return new Response(JSON.stringify({ ok: true, balance: 900, username: 'legacy', entitlements: [], auto_renew: [] }), { status: 200 });
+    }
+    throw new Error('Unexpected bank endpoint in legacy Pass test: ' + url.pathname);
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  const old = await call('/api/init');
+  await call('/api/admin/add', { to: old.j.id, n: 1000 }, { 'X-MK-Admin': 'x'.repeat(24) });
+  const bought = await call('/api/pass/buy', { tier: 'pro' }, { Authorization: 'Bearer ' + old.j.id + '.' + old.j.token });
+  assert.equal(bought.s, 200, JSON.stringify(bought.j));
+
+  const id = await passAppSession(env, call, 'legacy-central-pass@example.com');
+  const linked = await call('/api/npass/id/sync', { hesap: old.j.id + '.' + old.j.token }, id.H);
+  assert.equal(linked.s, 200, JSON.stringify(linked.j));
+
+  const state = await call('/api/npass/id/pass/state', {}, id.H);
+  assert.equal(state.s, 200, JSON.stringify(state.j));
+  assert.ok(imported.some(r => r.record_type === 'entitlement' && r.currency === 'KRS' && r.product_id === 'mantar-pro'));
+  assert.ok(imported.some(r => r.record_type === 'purchase' && r.legacy_price > 0 && r.currency === 'KRS'));
+  assert.ok(imported.every(r => r.currency === 'KRS'), 'eski ücretler FN olarak yeniden etiketlenmez');
+  assert.equal(imported.length, 2, 'üyelik özeti ve eski sipariş satırı ayrı ayrı bir kez aktarılır');
 });

@@ -145,6 +145,8 @@ CREATE INDEX IF NOT EXISTS id_sessions_a ON id_sessions(a_hash);
 CREATE INDEX IF NOT EXISTS id_sessions_r ON id_sessions(r_hash);
 CREATE TABLE IF NOT EXISTS id_codes (uid TEXT NOT NULL, kind TEXT NOT NULL, h TEXT NOT NULL, exp INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (uid, kind));
 CREATE TABLE IF NOT EXISTS id_chal (id TEXT PRIMARY KEY, uid TEXT NOT NULL, exp INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS id_recovery_codes ( hash TEXT PRIMARY KEY, uid TEXT NOT NULL, created INTEGER NOT NULL );
+CREATE INDEX IF NOT EXISTS id_recovery_codes_uid ON id_recovery_codes(uid);
 CREATE TABLE IF NOT EXISTS id_events (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, type TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS id_events_uid ON id_events(uid, id);
 CREATE TABLE IF NOT EXISTS id_photos (uid TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL);
@@ -169,6 +171,10 @@ CREATE TABLE IF NOT EXISTS id_app_sessions (
 CREATE INDEX IF NOT EXISTS id_app_sessions_uid ON id_app_sessions(uid);
 CREATE INDEX IF NOT EXISTS id_app_sessions_a ON id_app_sessions(a_hash);
 CREATE INDEX IF NOT EXISTS id_app_sessions_r ON id_app_sessions(r_hash);
+
+-- FOREVYE ID Passport cross-device one-time approval requests (3-minute TTL).
+CREATE TABLE IF NOT EXISTS id_device_auth ( id TEXT PRIMARY KEY, app TEXT NOT NULL, redirect TEXT NOT NULL, state TEXT NOT NULL, challenge TEXT NOT NULL, approval_hash TEXT NOT NULL, poll_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', uid TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, exp INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0, code_issued INTEGER NOT NULL DEFAULT 0 );
+CREATE INDEX IF NOT EXISTS id_device_auth_exp ON id_device_auth(status, exp);
 CREATE TABLE IF NOT EXISTS np_links (uid TEXT PRIMARY KEY, site_id TEXT NOT NULL UNIQUE, at INTEGER NOT NULL);
 
 -- FOREVYE ID ile bağlanan Nexus Pass cüzdanı: banka aktarımı ve isteğe bağlı abonelik paylaşım kodları.

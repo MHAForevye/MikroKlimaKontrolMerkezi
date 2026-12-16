@@ -14,6 +14,8 @@ const ID_SCHEMA = [
   "CREATE INDEX IF NOT EXISTS id_sessions_r ON id_sessions(r_hash)",
   "CREATE TABLE IF NOT EXISTS id_codes (uid TEXT NOT NULL, kind TEXT NOT NULL, h TEXT NOT NULL, exp INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (uid, kind))",
   "CREATE TABLE IF NOT EXISTS id_chal (id TEXT PRIMARY KEY, uid TEXT NOT NULL, exp INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0)",
+  "CREATE TABLE IF NOT EXISTS id_recovery_codes ( hash TEXT PRIMARY KEY, uid TEXT NOT NULL, created INTEGER NOT NULL )",
+  "CREATE INDEX IF NOT EXISTS id_recovery_codes_uid ON id_recovery_codes(uid)",
   "CREATE TABLE IF NOT EXISTS id_events (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL, type TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS id_events_uid ON id_events(uid, id)",
   "CREATE TABLE IF NOT EXISTS id_photos (uid TEXT PRIMARY KEY, mime TEXT NOT NULL, data BLOB NOT NULL)",
@@ -23,7 +25,9 @@ const ID_SCHEMA = [
   "CREATE TABLE IF NOT EXISTS id_app_sessions ( id TEXT PRIMARY KEY, uid TEXT NOT NULL, app TEXT NOT NULL, a_hash TEXT NOT NULL, r_hash TEXT NOT NULL, a_exp INTEGER NOT NULL, r_exp INTEGER NOT NULL, created INTEGER NOT NULL, last INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0 )",
   "CREATE INDEX IF NOT EXISTS id_app_sessions_uid ON id_app_sessions(uid)",
   "CREATE INDEX IF NOT EXISTS id_app_sessions_a ON id_app_sessions(a_hash)",
-  "CREATE INDEX IF NOT EXISTS id_app_sessions_r ON id_app_sessions(r_hash)"
+  "CREATE INDEX IF NOT EXISTS id_app_sessions_r ON id_app_sessions(r_hash)",
+  "CREATE TABLE IF NOT EXISTS id_device_auth ( id TEXT PRIMARY KEY, app TEXT NOT NULL, redirect TEXT NOT NULL, state TEXT NOT NULL, challenge TEXT NOT NULL, approval_hash TEXT NOT NULL, poll_hash TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', uid TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, exp INTEGER NOT NULL, decided_at INTEGER NOT NULL DEFAULT 0, code_issued INTEGER NOT NULL DEFAULT 0 )",
+  "CREATE INDEX IF NOT EXISTS id_device_auth_exp ON id_device_auth(status, exp)"
 ];
 const ID_SCHEMA_OK = new WeakSet();
 async function ensureIdSchema(env) {
@@ -267,10 +271,19 @@ export function makeIdentity(c) {
       if (!ch || !u || ch.uid !== u.id) throw new E('Doğrulama oturumu geçersiz.', 'BAD_CHALLENGE', 401);
       if (ch.tries >= 5) { await env.DB.prepare('DELETE FROM id_chal WHERE id=?').bind(chId).run(); throw new E('Çok fazla hatalı deneme. Baştan giriş yapın.', 'RATE_LIMIT', 429); }
       await env.DB.prepare('UPDATE id_chal SET tries=tries+1 WHERE id=?').bind(chId).run();
-      if (u.tf_method === 'email') await checkCode(env, u, 'login2fa', b.code);
+      let loginMethod = '2FA';
+      if (b.recoveryCode === true) {
+        const normalized = String(b.code || '').toUpperCase().replace(/[^0-9A-F]/g, '');
+        if (!/^[0-9A-F]{20}$/.test(normalized)) throw new E('Kurtarma kodu geçersiz.', 'RECOVERY_CODE_INVALID');
+        const consumed = await env.DB.prepare('DELETE FROM id_recovery_codes WHERE uid=? AND hash=?')
+          .bind(u.id, await sha256hex('recovery|' + u.id + '|' + normalized)).run();
+        if (!consumed.meta || !consumed.meta.changes) throw new E('Kurtarma kodu geçersiz veya daha önce kullanılmış.', 'RECOVERY_CODE_INVALID');
+        loginMethod = '2FA kurtarma kodu';
+        await event(env, u.id, '2fa_recovery_used');
+      } else if (u.tf_method === 'email') await checkCode(env, u, 'login2fa', b.code);
       else if (!(await totpOk(u.tf_secret, String(b.code || '').trim()))) throw new E('Authenticator kodu hatalı.', 'CODE_INVALID');
       await env.DB.prepare('DELETE FROM id_chal WHERE id=?').bind(chId).run();
-      return ok(await newSession(env, req, u, '2FA'));
+      return ok(await newSession(env, req, u, loginMethod));
     },
     async refresh(env, req, b) {
       const rt = String(b.refreshToken || '');
@@ -392,15 +405,29 @@ export function makeIdentity(c) {
       await limit(env, 'idtf2', u.id, 10);
       if (d.method === 'email') await checkCode(env, u, 'tfsetup', b.code);
       else if (!(await totpOk(d.secret, String(b.code || '').trim()))) throw new E('Authenticator kodu hatalı.', 'CODE_INVALID');
-      await env.DB.prepare('UPDATE id_users SET tf_method=?, tf_secret=?, tf_draft=NULL WHERE id=?').bind(d.method, d.secret || null, u.id).run();
+      const recoveryCodes = Array.from({ length: 10 }, () => rndHex(10).toUpperCase().match(/.{1,5}/g).join('-'));
+      const statements = [
+        env.DB.prepare('DELETE FROM id_recovery_codes WHERE uid=?').bind(u.id),
+        env.DB.prepare('UPDATE id_users SET tf_method=?, tf_secret=?, tf_draft=NULL WHERE id=?').bind(d.method, d.secret || null, u.id)
+      ];
+      for (const code of recoveryCodes) {
+        const normalized = code.replace(/-/g, '');
+        statements.push(env.DB.prepare('INSERT INTO id_recovery_codes(hash,uid,created) VALUES(?,?,?)')
+          .bind(await sha256hex('recovery|' + u.id + '|' + normalized), u.id, Date.now()));
+      }
+      await env.DB.batch(statements);
       await event(env, u.id, '2fa_enabled', d.method);
-      await sendMail(env, u.email, 'İki aşamalı doğrulama açıldı', 'Yöntem: ' + (d.method === 'email' ? 'E-posta kodu' : 'Authenticator uygulaması'));
-      return json(publicUser(await env.DB.prepare('SELECT * FROM id_users WHERE id=?').bind(u.id).first(), new URL(req.url).origin));
+      await sendMail(env, u.email, 'İki aşamalı doğrulama açıldı', 'Yöntem: ' + (d.method === 'email' ? 'E-posta kodu' : 'Authenticator') + '. Hesabınıza 10 adet tek kullanımlık kurtarma kodu tanımlandı.');
+      const updated = await env.DB.prepare('SELECT * FROM id_users WHERE id=?').bind(u.id).first();
+      return ok({ ...publicUser(updated, new URL(req.url).origin), recoveryCodes });
     },
     async twoFaDisable(env, req, b) {
       const { u } = await need(env, req);
       if (!(await pwOk(env, u, b.password))) throw new E('Parola hatalı.', 'BAD_CREDENTIALS', 401);
-      await env.DB.prepare('UPDATE id_users SET tf_method=NULL, tf_secret=NULL, tf_draft=NULL WHERE id=?').bind(u.id).run();
+      await env.DB.batch([
+        env.DB.prepare('UPDATE id_users SET tf_method=NULL, tf_secret=NULL, tf_draft=NULL WHERE id=?').bind(u.id),
+        env.DB.prepare('DELETE FROM id_recovery_codes WHERE uid=?').bind(u.id)
+      ]);
       await event(env, u.id, '2fa_disabled');
       await sendMail(env, u.email, 'İki aşamalı doğrulama kapatıldı', 'Hesabınızda 2FA devre dışı bırakıldı.');
       return json(publicUser(await env.DB.prepare('SELECT * FROM id_users WHERE id=?').bind(u.id).first(), new URL(req.url).origin));
@@ -416,7 +443,7 @@ export function makeIdentity(c) {
       const { u } = await need(env, req);
       const g = await env.DB.prepare('SELECT nopw FROM id_google WHERE uid=?').bind(u.id).first();
       if (!(g && g.nopw) && !(await pwOk(env, u, b.password))) throw new E('Parola hatalı.', 'BAD_CREDENTIALS', 401);   // parolası olmayan (yalnız Google) hesap oturumla silinebilir
-      await env.DB.batch(['id_sessions', 'id_app_sessions', 'id_authcodes', 'id_codes', 'id_chal', 'id_events', 'id_photos', 'id_google', 'np_links'].map(t => env.DB.prepare('DELETE FROM ' + t + ' WHERE uid=?').bind(u.id)).concat(env.DB.prepare('DELETE FROM id_users WHERE id=?').bind(u.id)));
+      await env.DB.batch(['id_sessions', 'id_app_sessions', 'id_authcodes', 'id_codes', 'id_chal', 'id_recovery_codes', 'id_events', 'id_photos', 'id_google', 'np_links'].map(t => env.DB.prepare('DELETE FROM ' + t + ' WHERE uid=?').bind(u.id)).concat(env.DB.prepare('DELETE FROM id_users WHERE id=?').bind(u.id)));
       return ok({ ok: true, googleLinkRemoved: !!b.unlinkGoogle });
     }
   };
@@ -537,6 +564,88 @@ export function makeIdentity(c) {
     const { u } = await need(env, req), a = checkApp(env, b), m = j(u.apps) || {};
     return ok({ app: { id: a.id, name: a.name, scopes: a.scopes }, connected: !!(m[a.id] && m[a.id].connected), email: u.email });
   };
+  // Cross-device Passport: QR carries only a short-lived approval secret; no account or session token.
+  H_.deviceStart = async (env, req, b) => {
+    const ip = req.headers.get('CF-Connecting-IP') || (req.cf && req.cf.colo) || 'unknown';
+    await limit(env, 'id-device-start', ip, 15, 'Çok fazla cihaz eşleştirme isteği. Biraz bekleyip tekrar deneyin.');
+    const a = checkApp(env, b);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(String(b.challenge || ''))) throw new E('Geçersiz PKCE değeri.', 'VALIDATION');
+    const state = String(b.state || '');
+    if (!/^[A-Za-z0-9._~-]{8,200}$/.test(state)) throw new E('Geçersiz state.', 'VALIDATION');
+    const id = rndHex(16), approvalToken = b64(rnd(32)), pollToken = b64(rnd(32)), now = Date.now();
+    const exp = now + 3 * 60e3;
+    await env.DB.prepare(`DELETE FROM id_device_auth WHERE exp < ? OR (status IN ('denied','canceled','expired') AND decided_at > 0 AND decided_at < ?)`)
+      .bind(now - 24 * 60 * 60e3, now - 24 * 60 * 60e3).run();
+    await env.DB.prepare(`INSERT INTO id_device_auth(id,app,redirect,state,challenge,approval_hash,poll_hash,status,uid,created,exp)
+      VALUES(?,?,?,?,?,?,?,'pending','',?,?)`)
+      .bind(id, a.id, String(b.redirect), state, String(b.challenge), await sha256hex('device-approval|' + approvalToken), await sha256hex('device-poll|' + pollToken), now, exp).run();
+    return ok({ requestId: id, approvalToken, pollToken, expiresAt: exp, expiresIn: 180 });
+  };
+  H_.deviceInfo = async (env, req, b) => {
+    const id = String(b.requestId || ''), token = String(b.token || '');
+    if (!/^[a-f0-9]{32}$/.test(id) || !/^[A-Za-z0-9_-]{40,64}$/.test(token)) throw new E('Eşleştirme isteği geçersiz.', 'DEVICE_INVALID');
+    await limit(env, 'id-device-info', req.headers.get('CF-Connecting-IP') || 'unknown', 40);
+    const row = await env.DB.prepare('SELECT * FROM id_device_auth WHERE id=?').bind(id).first();
+    if (!row || row.status !== 'pending' || row.exp <= Date.now() || !eq(row.approval_hash, await sha256hex('device-approval|' + token))) throw new E('Bu QR isteği geçersiz, kullanılmış veya süresi dolmuş.', 'DEVICE_EXPIRED', 410);
+    const a = ID_CFG.apps.find(x => x.id === row.app);
+    if (!a) throw new E('Uygulama artık kayıtlı değil.', 'BAD_APP', 400);
+    let origin = ''; try { origin = new URL(row.redirect).origin; } catch (_) {}
+    return ok({ requestId: id, app: { id: a.id, name: a.name, scopes: a.scopes }, redirectOrigin: origin, expiresAt: row.exp, expiresIn: Math.max(0, Math.ceil((row.exp - Date.now()) / 1000)) });
+  };
+  H_.deviceDecision = async (env, req, b) => {
+    const { u } = await need(env, req);
+    if (!u.verified) throw new E('Cihaz girişini onaylamak için e-posta doğrulaması gerekli.', 'EMAIL_UNVERIFIED', 403);
+    const id = String(b.requestId || ''), token = String(b.token || ''), approve = b.approve === true;
+    if (!/^[a-f0-9]{32}$/.test(id) || !/^[A-Za-z0-9_-]{40,64}$/.test(token)) throw new E('Eşleştirme isteği geçersiz.', 'DEVICE_INVALID');
+    await limit(env, 'id-device-decision', u.id, 20);
+    const row = await env.DB.prepare('SELECT * FROM id_device_auth WHERE id=?').bind(id).first();
+    if (!row || row.status !== 'pending' || row.exp <= Date.now() || !eq(row.approval_hash, await sha256hex('device-approval|' + token))) throw new E('İstek artık beklemede değil veya süresi dolmuş.', 'DEVICE_EXPIRED', 410);
+    const status = approve ? 'approved' : 'denied', now = Date.now();
+    const statements = [];
+    if (approve) {
+      const apps = j(u.apps) || {};
+      apps[row.app] = Object.assign({ displayName: '' }, apps[row.app], { connected: true });
+      statements.push(env.DB.prepare('UPDATE id_users SET apps=? WHERE id=?').bind(JSON.stringify(apps), u.id));
+    }
+    statements.push(env.DB.prepare(`UPDATE id_device_auth SET status=?,uid=?,decided_at=? WHERE id=? AND status='pending' AND exp>?`)
+      .bind(status, u.id, now, id, now));
+    const results = await env.DB.batch(statements);
+    const decisionResult = results[results.length - 1];
+    if (!decisionResult.meta || !decisionResult.meta.changes) throw new E('Bu istek başka bir işlemde zaten sonuçlandırıldı.', 'DEVICE_USED', 409);
+    await event(env, u.id, approve ? 'device_login_approved' : 'device_login_denied', row.app + ' · ' + (new URL(row.redirect)).origin);
+    return ok({ status, decidedAt: now });
+  };
+  H_.devicePoll = async (env, req, b) => {
+    const id = String(b.requestId || ''), token = String(b.pollToken || '');
+    if (!/^[a-f0-9]{32}$/.test(id) || !/^[A-Za-z0-9_-]{40,64}$/.test(token)) throw new E('Eşleştirme oturumu geçersiz.', 'DEVICE_INVALID');
+    await limit(env, 'id-device-poll', req.headers.get('CF-Connecting-IP') || 'unknown', 120);
+    const row = await env.DB.prepare('SELECT * FROM id_device_auth WHERE id=?').bind(id).first();
+    if (!row || !eq(row.poll_hash, await sha256hex('device-poll|' + token))) throw new E('Eşleştirme oturumu bulunamadı.', 'DEVICE_INVALID', 404);
+    if (row.exp <= Date.now()) {
+      if (row.status === 'pending') await env.DB.prepare("UPDATE id_device_auth SET status='expired' WHERE id=? AND status='pending'").bind(id).run();
+      return ok({ status: 'expired' });
+    }
+    if (row.status === 'denied' || row.status === 'canceled' || row.status === 'expired') return ok({ status: row.status });
+    if (row.status !== 'approved' || !row.uid) return ok({ status: 'pending', expiresAt: row.exp });
+    // Deterministic one-time code allows a lost poll response to be retried without issuing a second grant.
+    const digest = await crypto.subtle.digest('SHA-256', te.encode('device-code|' + id + '|' + token));
+    const code = b64u(new Uint8Array(digest));
+    const codeHash = await sha256hex('ac|' + code);
+    await env.DB.prepare(`INSERT INTO id_authcodes(h,uid,app,redirect,challenge,exp,used) VALUES(?,?,?,?,?,?,0)
+      ON CONFLICT(h) DO NOTHING`).bind(codeHash, row.uid, row.app, row.redirect, row.challenge, Math.min(row.exp, Date.now() + 60e3)).run();
+    await env.DB.prepare('UPDATE id_device_auth SET code_issued=1 WHERE id=? AND code_issued=0').bind(id).run();
+    const redirect = row.redirect + (row.redirect.includes('?') ? '&' : '?') + 'code=' + encodeURIComponent(code) + '&state=' + encodeURIComponent(row.state);
+    return ok({ status: 'approved', redirect });
+  };
+  H_.deviceCancel = async (env, req, b) => {
+    const id = String(b.requestId || ''), token = String(b.pollToken || '');
+    if (!/^[a-f0-9]{32}$/.test(id) || !/^[A-Za-z0-9_-]{40,64}$/.test(token)) throw new E('Eşleştirme oturumu geçersiz.', 'DEVICE_INVALID');
+    const row = await env.DB.prepare('SELECT poll_hash,status FROM id_device_auth WHERE id=?').bind(id).first();
+    if (!row || !eq(row.poll_hash, await sha256hex('device-poll|' + token))) throw new E('Eşleştirme oturumu bulunamadı.', 'DEVICE_INVALID', 404);
+    if (row.status === 'pending') await env.DB.prepare("UPDATE id_device_auth SET status='canceled' WHERE id=? AND status='pending'").bind(id).run();
+    return ok({ status: 'canceled' });
+  };
+
   H_.authorize = async (env, req, b) => {
     const { u } = await need(env, req), a = checkApp(env, b);
     if (!/^[A-Za-z0-9_-]{43}$/.test(String(b.challenge || ''))) throw new E('Geçersiz PKCE değeri.', 'VALIDATION');
@@ -625,6 +734,11 @@ export function makeIdentity(c) {
         }
         case 'POST /identity/oauth/google': return await H_.googleLogin(env, req, b);
         case 'POST /identity/oauth/google/link': return await H_.googleLink(env, req, b);
+        case 'POST /identity/device/start': return await H_.deviceStart(env, req, b);
+        case 'POST /identity/device/info': return await H_.deviceInfo(env, req, b);
+        case 'POST /identity/device/decision': return await H_.deviceDecision(env, req, b);
+        case 'POST /identity/device/poll': return await H_.devicePoll(env, req, b);
+        case 'POST /identity/device/cancel': return await H_.deviceCancel(env, req, b);
         case 'POST /identity/authorize/info': return await H_.authorizeInfo(env, req, b);
         case 'POST /identity/authorize': return await H_.authorize(env, req, b);
         case 'POST /identity/token/exchange': return await H_.exchange(env, req, b);

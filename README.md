@@ -178,3 +178,19 @@ Ayrıntılar için [gizlilik.html](gizlilik.html).
 - Mikro-Klima Worker, ID jetonunu kendi D1 `id_app_sessions` tablosunda doğrular; doğrulanmış e-posta/ID bilgisini alır ve Nexus Banka'ya `NEXUS_SECRET` ile HMAC imzalı sunucu-sunucu isteği gönderir.
 - Nexus Worker ayrı Cloudflare hesabında `https://forevye-nexus.forevyenexus.workers.dev` adresindedir. O taraftaki `GIFTCARD_API_SECRET`, Mikro-Klima'daki `NEXUS_SECRET` ile aynı olmalıdır. Banka işlemleri Nexus'taki `/api/ext/game/account` ve `/api/ext/game/convert` uçlarında yürütülür.
 - Asfalt tarayıcısı Nexus Worker'ına doğrudan bağlanmaz; Nexus adresi, imza anahtarı veya banka servis sırrı istemciye konmaz. İki GitHub Pages origin'i (`mhaforevye.github.io`, `frovyes.github.io`) CORS allowlist'inde sabittir.
+
+
+## Birleşik güncelleme: Passport QR + Nexus Pass yenileme
+
+- FOREVYE ID Passport artık bilgisayar-telefon arasında QR ile onay akışı sunar. İstekler 3 dakika ile sınırlıdır; onay/ret tek kullanımlıktır ve istek kimlikleri D1'de özet tokenlarla saklanır.
+- Nexus Pass ID köprüsü ödeme kaynakları ve otomatik yenileme ayar uçlarını da yönlendirir (`/api/ext/pass/payment-sources`, `/api/ext/pass/auto-renew`).
+- Gerçek banka kartından tahsilat bu kodun kapsamı değildir; Nexus Bank tarafındaki uygulama içi FN/Kristal defteri ve yetkili ödeme sağlayıcısı entegrasyonu ayrı yapılandırma gerektirir.
+
+Dağıtım: Önce Nexus Bank/Pass yamalarını, sonra Mikro-Klima Worker'ı, ardından FOREVYE ID statik Pages dosyalarını yayınlayın. Ayrıntı için birleşik yama ZIP'indeki `README_YAMA_KURULUM.md` dosyasına bakın.
+
+
+## FOREVYE ID güvenlik ve Passport güncellemesi
+
+- Passport cihaz eşleştirme uçları `worker/identity.js` içindedir. D1 `id_device_auth` tablosu Worker tarafından kendiliğinden oluşturulur; `schema.sql` da aynı şemayı içerir. QR istekleri üç dakikada sona erer; eski kayıtlar yeni isteklerde temizlenir.
+- 2FA etkinleştirmesinde 10 adet yedek kurtarma kodu üretilir. Veritabanında yalnızca SHA-256 özeti tutulur. Her kod tek kullanımlıdır; 2FA kapatıldığında kullanılmamış kodlar silinir.
+- Kullanıcı arayüzü FOREVYE ID Pages deposundadır; bu Worker değişiklikleri tek başına QR arayüzünü yayınlamaz. Her iki repo dağıtılmalıdır.
