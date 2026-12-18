@@ -15,6 +15,9 @@ const CFG = {
     { name: '3 Günlük Paket',            short: '3 günlük', cost: 500 },
     { name: '7 Günlük Paket (Haftalık)', short: '7 günlük', cost: 1000 }
   ],
+  // AstCam: FOREVYE ID hesabı açıldığı andan itibaren 3 gün deneme; sonrası 30 kristal/gün.
+  // Çevrimdışı imzalı yetki en fazla 7 gün geçerli kalır (gerçek bitiş tarihini aşmaz).
+  astcam: { trialDays: 3, dayCost: 30, graceDays: 7 },
   // Mantar Pano geçişleri: kristalle alınır, kod ile açılır. Süre kod ilk kullanıldığında başlar.
   mantar: {
     days: 7,                // her geçişin süresi (gün)
@@ -738,6 +741,9 @@ function subscriptionCatalog() {
    price:plan.cost,durationSec:plan.days*86400,durationLabel:plan.days+' gün',
    image:app.app==='mikro-plan'?'':'/assets/subscriptions/'+app.app+'.png',description:app.features});
  }
+ out.push({ id:'astcam-pro-1', app:'astcam', appName:'AstCam', tier:'pro',
+  name:'AstCam Pro · 1 gün', price:CFG.astcam.dayCost, durationSec:86400,
+  durationLabel:'1 gün', image:'', description:'AstCam tam erişim' });
  return out;
 }
 async function subscriptionState(env, uid) {
@@ -751,8 +757,14 @@ async function subscriptionState(env, uid) {
 async function subscriptionApi(req,env,u,path,b,opts={}) {
  await ensureSubscriptions(env);
  const balance = Number.isFinite(Number(opts.balance)) ? Number(opts.balance) : Number(u.bal || 0);
- if(path==='/api/subscriptions/catalog') return json({products:subscriptionCatalog()});
- if(path==='/api/subscriptions/state') return json({balance,subscriptions:await subscriptionState(env,u.id)});
+ // FOREVYE ID kayıt adları ile abonelik ürünlerindeki tarihî app etiketleri
+ // birebir aynı olmayan uygulamalar için yalnızca ürün kapsamı eşlemesi.
+ const scopedAppId = opts.appId ? ({ 'mantar-pano':'mantarpano', 'retro-camera':'retro' }[opts.appId] || opts.appId) : null;
+ if(path==='/api/subscriptions/catalog') return json({products:subscriptionCatalog().filter(p=>!scopedAppId || p.app===scopedAppId)});
+ if(path==='/api/subscriptions/state') {
+  const rows=await subscriptionState(env,u.id);
+  return json({balance,subscriptions:scopedAppId?rows.filter(x=>x.app===scopedAppId):rows});
+ }
  if(path==='/api/subscriptions/purchase') {
   await rlBump(env,'subbuy',u.id);
   if((await rlCount(env,'subbuy',u.id))>CFG.buyPer10m) return tooMany();
@@ -760,6 +772,7 @@ async function subscriptionApi(req,env,u,path,b,opts={}) {
   if(!/^[A-Za-z0-9_-]{12,80}$/.test(idem)||periods===null) return fail('Geçersiz satın alma isteği.');
   const p=subscriptionCatalog().find(x=>x.id===pid);
   if(!p) return fail('Ürün satışta değil.',404);
+  if(scopedAppId && p.app!==scopedAppId) return fail('Bu ürün başka bir FOREVYE uygulamasına ait.',403,{code:'subscription_app_mismatch'});
   const prior=await env.DB.prepare('SELECT * FROM subscription_orders WHERE uid=? AND idem=?').bind(u.id,idem).first();
   if(prior) return json({ok:true,replayed:true,balance,subscriptions:await subscriptionState(env,u.id)});
   const cost=p.price*periods;
@@ -819,6 +832,7 @@ async function subscriptionApi(req,env,u,path,b,opts={}) {
  }
  if(path==='/api/subscriptions/auto-renew') {
   const pid=String(b.product_id||''), enabled=b.enabled===true?1:0;
+  if(scopedAppId && !subscriptionCatalog().some(p=>p.id===pid && p.app===scopedAppId)) return fail('Bu ürün başka bir FOREVYE uygulamasına ait.',403,{code:'subscription_app_mismatch'});
   if(opts.bankOnly && enabled) return fail('Banka bakiyesinden otomatik çekim bu abonelikte açılmıyor. Süreyi Kristal mağazasından elle uzatabilirsin.',409);
   const r=await env.DB.prepare("UPDATE subscriptions SET auto_renew=?,status=CASE WHEN ?=1 AND status='payment_failed' THEN 'active' ELSE status END,updated_at=? WHERE uid=? AND product_id=? AND status IN ('active','payment_failed')")
    .bind(enabled,enabled,nowSec(),u.id,pid).run();
@@ -890,7 +904,7 @@ async function route(req, env) {
   if (b === null) return fail('İstek çok büyük.', 413);
   if (open) return mantarRedeem(req, env, b, path.endsWith('/verify'), open);
 
-  if (path.startsWith('/api/npass/') || path.startsWith('/api/mikro-klima/id/') || path.startsWith('/api/asfalt-ruzgari/id/game/') || path.startsWith('/api/app/id/subscriptions/')) return NEX.handle(path, req, env, b);
+  if (path.startsWith('/api/npass/') || path.startsWith('/api/mikro-klima/id/') || path.startsWith('/api/asfalt-ruzgari/id/game/') || path.startsWith('/api/astcam/id/') || path.startsWith('/api/app/id/subscriptions/')) return NEX.handle(path, req, env, b);
   if (path.startsWith('/api/timer-reward/')) {
     // Tek kimlik kaynağı FOREVYE ID'dir. Ödül hesabı doğrudan Nexus Banka'nın
     // id_links -> crystal_holdings tablolarına bağlanır; yedek anahtar/np_links kullanılmaz.
@@ -943,7 +957,7 @@ async function route(req, env) {
 }
 
 /* ===== Modüller (Nexus Pass, Nexus hediye kartı, FOREVYE ID) ===== */
-const CTX = { today, streakNext, appAuth: (...a) => IDENT.appAuth(...a), isAdmin, adminGift, adminVerify, adminDone, json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, cardOk, ensureCards, state, claimDaily, subscriptionApi };
+const CTX = { today, streakNext, appAuth: (...a) => IDENT.appAuth(...a), isAdmin, adminGift, adminVerify, adminDone, json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, cardOk, ensureCards, state, claimDaily, subscriptionApi, ensureSubscriptions };
 const NEX = makeNexus(CTX), IDENT = makeIdentity(CTX), TIMER_REWARDS = makeTimerRewards(CTX);
 /* FOREVYE ID'ye erişebilen adresler: koda gömülü iki GitHub hesabı (worker/origins.js, HER ZAMAN) + ID_ORIGIN/MARKET_ORIGIN/ZP_ORIGIN (virgülle, ek adresler).
    Panel değişkenleri boş/yanlış olsa bile FOREVYE ID çalışır. Çerez yok, kimlik Authorization başlığında. */

@@ -17,9 +17,26 @@ export const NP = {
 const prod = id => NP.products.find(p => p.id === String(id)) || null;
 
 export function makeNexus(c) {
-  const { json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, state, claimDaily, subscriptionApi } = c;
+  const { json, fail, sha256hex, rndStr, rndInt, eq, nowSec, addLog, rlBump, rlCount, tooMany, toInt, auth, AB, CFG, stamp, state, claimDaily, subscriptionApi, ensureSubscriptions } = c;
   const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('');
   const nowMs = () => Date.now();
+  const te = new TextEncoder();
+  function b64url(bytes) {
+    let binary = '';
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  async function signAstcam(env, payload) {
+    const raw = env.ASTCAM_SIGN_KEY;
+    if (!raw) throw new Error('ASTCAM_SIGN_KEY is not configured');
+    const jwk = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!jwk || jwk.kty !== 'EC' || jwk.crv !== 'P-256' || !jwk.d) throw new Error('ASTCAM_SIGN_KEY is not a P-256 private JWK');
+    const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+    const encoded = b64url(te.encode(JSON.stringify(payload)));
+    const signature = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, te.encode(encoded)));
+    if (signature.length !== 64) throw new Error('Unexpected ES256 signature length');
+    return encoded + '.' + b64url(signature);
+  }
   const idSchemaReady = new WeakSet();
   async function ensureIdWalletSchema(env) {
     if (idSchemaReady.has(env.DB)) return;
@@ -594,7 +611,7 @@ export function makeNexus(c) {
 
   async function idSync(env, a, b) {
     const identity = await idIdentity(env, a.uid, true);
-    if (!identity) return fail('Nexus Pass için doğrulanmış FOREVYE ID gerekli.', 403, { code: 'id_email_unverified' });
+    if (!identity) return fail('Abonelik satın almak için doğrulanmış FOREVYE ID e-posta adresi gerekli.', 403, { code: 'id_email_unverified' });
     const u = await walletForId(env, a, b);
     if (u instanceof Response) return u;
     // Eski cüzdanda kalan kristal, bir defa Banka'ya taşınır; sonrasında Pass yalnızca Banka bakiyesini okur.
@@ -779,7 +796,41 @@ export function makeNexus(c) {
     return { ok: true, imported, purchases };
   }
 
-  async function idSubscriptionApi(req, env, a, b, path) {
+  async function astcamEntitlement(env, a, b) {
+    const identity = await idIdentity(env, a.uid, true);
+    if (!identity) return fail('AstCam için doğrulanmış FOREVYE ID e-posta adresi gerekli.', 403, { code: 'id_email_unverified' });
+    const user = await env.DB.prepare('SELECT created,verified FROM id_users WHERE id=?').bind(a.uid).first();
+    if (!user || !user.verified) return fail('AstCam için doğrulanmış FOREVYE ID e-posta adresi gerekli.', 403, { code: 'id_email_unverified' });
+    const iid = String(b.iid || '');
+    if (!/^[A-Za-z0-9-]{16,64}$/.test(iid)) return fail('Kurulum kimliği geçersiz.', 400, { code: 'invalid_installation_id' });
+
+    // Şema hazırlanır fakat burada cüzdan açılmaz ve Nexus Banka'ya istek gönderilmez.
+    await ensureIdWalletSchema(env);
+    await ensureSubscriptions(env);
+    const now = nowSec(), cfg = CFG.astcam;
+    const trialEnd = Math.floor(Number(user.created) / 1000) + cfg.trialDays * 86400;
+    const link = await env.DB.prepare('SELECT site_id FROM np_links WHERE uid=?').bind(a.uid).first();
+    const sub = link ? await env.DB.prepare("SELECT expires_at FROM subscriptions WHERE uid=? AND product_id='astcam-pro-1' AND status='active'").bind(link.site_id).first() : null;
+    const subEnd = sub ? Number(sub.expires_at) || 0 : 0;
+    const until = Math.max(trialEnd, subEnd);
+    const base = { ok: true, serverTime: now, trialEnd, subEnd, until, pricePerDay: cfg.dayCost };
+    if (until <= now) return json({ ...base, state: 'expired' });
+
+    const state = subEnd > now ? 'active' : 'trial';
+    const validUntil = Math.min(until, now + cfg.graceDays * 86400);
+    let token;
+    try {
+      token = await signAstcam(env, {
+        app: 'astcam', uid: a.uid, iid, st: state,
+        exp: until * 1000, vu: validUntil * 1000, iat: now * 1000
+      });
+    } catch (_) {
+      return fail('AstCam yetki imza anahtarı sunucuda ayarlanmamış veya geçersiz.', 503, { code: 'astcam_signing_unavailable' });
+    }
+    return json({ ...base, state, validUntil, token });
+  }
+
+  async function idSubscriptionApi(req, env, a, b, path, appId = null) {
     const identity = await idIdentity(env, a.uid, true);
     if (!identity) return fail('Nexus Pass için doğrulanmış FOREVYE ID gerekli.', 403, { code: 'id_email_unverified' });
     const u = await walletForId(env, a, b);
@@ -789,7 +840,7 @@ export function makeNexus(c) {
     const bank = await bankService(env, identity, '/api/ext/crystal/account');
     if (!bank.ok) return fail(bank.error, bank.status, { code: bank.code || 'bank_unavailable' });
     const bankBalance = Number(bank.data.crystals || 0);
-    const prepared = await subscriptionApi(req, env, u, '/api/subscriptions/state', {}, { balance: bankBalance, bankOnly: true });
+    const prepared = await subscriptionApi(req, env, u, '/api/subscriptions/state', {}, { balance: bankBalance, bankOnly: true, appId });
     if (!prepared.ok) return prepared;
     await ensureIdWalletSchema(env);
     await migrateLegacyPasses(env, u);
@@ -803,7 +854,7 @@ export function makeNexus(c) {
     if (path === '/api/subscriptions/auto-renew' && b && b.enabled === true) {
       return fail('Eski KRS aboneliklerinde otomatik yenileme kapalı. Süreyi uygulamanın üyelik ekranından elle uzatabilirsin.', 409, { code: 'bank_manual_renewal' });
     }
-    const opts = { balance: bankBalance, bankOnly: true };
+    const opts = { balance: bankBalance, bankOnly: true, appId };
     if (path === '/api/subscriptions/purchase') {
       opts.chargeBank = async ({ cost, idem }) => {
         const ref = 'nps_' + a.uid.slice(4) + '_sub_' + idem;
@@ -1034,9 +1085,14 @@ export function makeNexus(c) {
       if (path === '/api/mikro-klima/id/admin/done') return climateIdAdmin(req, env, a, b, 'done');
       return fail('Bulunamadı.', 404);
     }
+    if (path.startsWith('/api/astcam/id/')) {
+      const a = await c.appAuth(env, req, 'astcam');
+      if (!a) return fail('FOREVYE ID AstCam uygulama oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });
+      if (path === '/api/astcam/id/entitlement') return astcamEntitlement(env, a, b);
+      return fail('AstCam kimlik yolu bulunamadı.', 404, { code: 'not_found' });
+    }
     // Her kayıtlı FOREVYE uygulaması kendi app-scoped ID jetonuyla yalnızca
-    // abonelik kataloğu/durumu/satın alma uçlarına erişebilir. Nexus Pass'in
-    // kimliği veya başka bir uygulamanın jetonu burada kabul edilmez.
+    // kendi abonelik kataloğu/durumu/satın alma uçlarına erişebilir.
     if (path.startsWith('/api/app/id/subscriptions/')) {
       const parts = path.split('/').filter(Boolean);
       const appId = parts[4] || '';
@@ -1044,7 +1100,7 @@ export function makeNexus(c) {
       if (!/^[a-z0-9-]{2,40}$/.test(appId) || !['catalog','state','purchase','auto-renew'].includes(action)) return fail('Abonelik yolu geçersiz.', 404);
       const appSession = await c.appAuth(env, req, appId);
       if (!appSession) return fail('FOREVYE ID uygulama oturumu geçersiz veya süresi dolmuş.', 401, { code: 'id_session_required' });
-      return idSubscriptionApi(req, env, appSession, b, '/api/subscriptions/' + action);
+      return idSubscriptionApi(req, env, appSession, b, '/api/subscriptions/' + action, appId);
     }
     if (path.startsWith('/api/npass/id/')) {
       const a = await c.appAuth(env, req, 'nexus-pass');

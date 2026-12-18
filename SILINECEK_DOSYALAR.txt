@@ -1,0 +1,4 @@
+GitHub arayüzünden sil:
+js/seri.js
+
+Bu, artık kullanılmayan eski istemci seri/alev dosyasıdır. tests/site.test.mjs ve DEGISIKLIKLER.md içeriği kaldırılmış olmasını bekler.
