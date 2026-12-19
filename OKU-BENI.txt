@@ -1,0 +1,1 @@
+Bu zip icindeki 5 PNG dosyasini proje kokundeki ayni isimli dosyalarin uzerine yazin (icon.png, icon-512.png, icon-maskable-512.png, apple-touch-icon.png, badge.png). Baska dosyaya dokunmaz. Boyutlar eskisiyle ayni, tests/site.test.mjs gecer.
